@@ -1,0 +1,727 @@
+///|
+/// Phantom-typed PTY capability markers (`MasterFd`, `SlaveFd`, `Open`,
+/// `Closed`), compile-time Match Type capability gates (`CanRead`, `CanWrite`,
+/// `CanResize`, `ReadGate`, `WriteGate`, `ResizeGate`), and ambient `using` /
+/// `given` session budgets over `graft-contrib/pty`.
+
+///|
+/// Phantom role marker for a PTY master endpoint.
+#valtype
+pub struct MasterFd {}
+
+///|
+pub fn MasterFd::marker() -> MasterFd {
+  MasterFd::{ }
+}
+
+///|
+/// Phantom role marker for a PTY slave endpoint.
+#valtype
+pub struct SlaveFd {}
+
+///|
+pub fn SlaveFd::marker() -> SlaveFd {
+  SlaveFd::{ }
+}
+
+///|
+/// Phantom lifecycle marker for an open PTY endpoint.
+#valtype
+pub struct Open {}
+
+///|
+pub fn Open::marker() -> Open {
+  Open::{ }
+}
+
+///|
+/// Phantom lifecycle marker for a statically closed PTY endpoint.
+#valtype
+pub struct Closed {}
+
+///|
+pub fn Closed::marker() -> Closed {
+  Closed::{ }
+}
+
+///|
+/// Compile-time Match Type evaluating to `true` when `(Role, State)` permits
+/// reading (`Open` `MasterFd` or `SlaveFd`), `false` when `Closed`.
+pub type CanRead[Role, State] = match Role {
+  MasterFd => match State {
+    Open => true
+    Closed => false
+    Other => CompileError["pty/typed: unsupported PTY state ", Other]
+  }
+  SlaveFd => match State {
+    Open => true
+    Closed => false
+    Other => CompileError["pty/typed: unsupported PTY state ", Other]
+  }
+  Other => CompileError["pty/typed: unsupported PTY role ", Other]
+}
+
+///|
+/// Compile-time Match Type evaluating to `true` when `(Role, State)` permits
+/// writing (`Open` `MasterFd` or `SlaveFd`), `false` when `Closed`.
+pub type CanWrite[Role, State] = match Role {
+  MasterFd => match State {
+    Open => true
+    Closed => false
+    Other => CompileError["pty/typed: unsupported PTY state ", Other]
+  }
+  SlaveFd => match State {
+    Open => true
+    Closed => false
+    Other => CompileError["pty/typed: unsupported PTY state ", Other]
+  }
+  Other => CompileError["pty/typed: unsupported PTY role ", Other]
+}
+
+///|
+/// Compile-time Match Type evaluating to `true` only for an `Open` `MasterFd`.
+/// Resizing, signaling, or waiting on a `SlaveFd` or `Closed` handle evaluates
+/// to `false`.
+pub type CanResize[Role, State] = match Role {
+  MasterFd => match State {
+    Open => true
+    Closed => false
+    Other => CompileError["pty/typed: unsupported PTY state ", Other]
+  }
+  SlaveFd => match State {
+    Open => false
+    Closed => false
+    Other => CompileError["pty/typed: unsupported PTY state ", Other]
+  }
+  Other => CompileError["pty/typed: unsupported PTY role ", Other]
+}
+
+///|
+/// Compile-time gate returning `T` when `CanRead[Role, State]` is `true`, or
+/// failing compilation with `CompileError`.
+pub type ReadGate[Role, State, T] = match CanRead[Role, State] {
+  true => T
+  false => CompileError["pty/typed: cannot read from PTY with role/state ", Role, " / ", State]
+}
+
+///|
+/// Compile-time gate returning `T` when `CanWrite[Role, State]` is `true`, or
+/// failing compilation with `CompileError`.
+pub type WriteGate[Role, State, T] = match CanWrite[Role, State] {
+  true => T
+  false => CompileError["pty/typed: cannot write to PTY with role/state ", Role, " / ", State]
+}
+
+///|
+/// Compile-time gate returning `T` when `CanResize[Role, State]` is `true`, or
+/// failing compilation with `CompileError` (rejecting `SlaveFd` and `Closed`).
+pub type ResizeGate[Role, State, T] = match CanResize[Role, State] {
+  true => T
+  false => CompileError["pty/typed: resize/control requires an Open MasterFd, got ", Role, " / ", State]
+}
+
+///|
+priv enum Endpoint {
+  Master(@pty.Pty)
+  Slave(@io.OwnedFd)
+}
+
+///|
+/// Phantom-typed PTY handle tracking endpoint role (`MasterFd` | `SlaveFd`)
+/// and lifecycle state (`Open` | `Closed`) at compile time.
+#warnings("-unused_type_variable")
+struct TypedPty[Role, State] {
+  endpoint : Endpoint
+}
+
+///|
+/// Ambient budget threaded via `using`/`given` for configured PTY spawning,
+/// polling, and chunked reads.
+#derive(Eq, Debug)
+pub(all) struct SessionBudget {
+  cols : Int32
+  rows : Int32
+  max_lines : Int32
+  poll_timeout_ms : Int32
+  read_chunk : Int32
+  max_polls : Int32
+}
+
+///|
+pub extend SessionBudget with Eq::{equal}
+
+///|
+/// Returns a default `SessionBudget` (`80x24`, `2000` lines, `50ms` poll,
+/// `4096` byte chunks, `60` poll rounds).
+pub fn SessionBudget::default() -> SessionBudget {
+  {
+    cols: 80,
+    rows: 24,
+    max_lines: 2000,
+    poll_timeout_ms: 50,
+    read_chunk: 4096,
+    max_polls: 60,
+  }
+}
+
+///|
+/// Spawns a child process attached to an `Open` `MasterFd` PTY.
+pub fn TypedPty::spawn_master(
+  argv : Array[String],
+  cols~ : Int32 = 80,
+  rows~ : Int32 = 24,
+  cwd? : String,
+) -> TypedPty[MasterFd, Open] raise @io.IoError {
+  { endpoint: .Master(@pty.Pty::spawn(argv, cols~, rows~, cwd?)), }
+}
+
+///|
+/// Wraps an existing open `@pty.Pty` as a `TypedPty[MasterFd, Open]`, raising
+/// `@io.Closed` if `pty` is already closed.
+pub fn TypedPty::from_master(
+  pty : @pty.Pty,
+) -> TypedPty[MasterFd, Open] raise @io.IoError {
+  guard pty.fd().inner() >= 0 else { raise @io.Closed }
+  { endpoint: .Master(pty), }
+}
+
+///|
+/// Wraps an open owned slave descriptor as a `TypedPty[SlaveFd, Open]`, raising
+/// `@io.InvalidArgument` if `owned` is not open.
+pub fn TypedPty::from_slave_fd(
+  owned : @io.OwnedFd,
+) -> TypedPty[SlaveFd, Open] raise @io.IoError {
+  guard owned.is_open() else {
+    raise @io.InvalidArgument(reason="slave PTY OwnedFd is not open")
+  }
+  { endpoint: .Slave(owned), }
+}
+
+///|
+/// Returns whether the underlying descriptor is currently open at runtime.
+pub fn[Role, State] TypedPty::is_open(self : TypedPty[Role, State]) -> Bool {
+  match self.endpoint {
+    Master(p) => p.fd().inner() >= 0
+    Slave(f) => f.is_open()
+  }
+}
+
+///|
+/// Returns the child PID for a `MasterFd` handle (`-1` if closed).
+pub fn[State] TypedPty::pid(self : TypedPty[MasterFd, State]) -> Int32 {
+  match self.endpoint {
+    Master(p) => p.pid()
+    Slave(_) => -1
+  }
+}
+
+///|
+/// Closes the PTY handle and transitions its static state from `Open` to
+/// `Closed`.
+pub fn[Role] TypedPty::into_closed(
+  self : TypedPty[Role, Open],
+) -> TypedPty[Role, Closed] {
+  match self.endpoint {
+    Master(p) => p.close()
+    Slave(f) => f.close()
+  }
+  { endpoint: self.endpoint, }
+}
+
+///|
+#doc(hidden)
+pub fn[Role, State] TypedPty::poll_in_raw_checked(
+  self : TypedPty[Role, State],
+  timeout_ms : Int32,
+) -> Bool raise @io.IoError {
+  let raw_fd = match self.endpoint {
+    Master(p) => p.fd()
+    Slave(f) => f.raw()
+  }
+  guard raw_fd.inner() >= 0 else { raise @io.Closed }
+  let entries = [@io.PollEntry::new(raw_fd, @io.POLL_IN)]
+  @io.poll_fds(entries, timeout_ms) > 0
+}
+
+///|
+#doc(hidden)
+pub fn[Role, State] TypedPty::read_raw_checked(
+  self : TypedPty[Role, State],
+  max_bytes : Int32,
+) -> Bytes raise @io.IoError {
+  match self.endpoint {
+    Master(p) => p.read_nonblocking(max_bytes~)
+    Slave(f) => {
+      guard f.is_open() else { raise @io.Closed }
+      if max_bytes <= 0 {
+        return b""
+      }
+      let buf = FixedArray::make(max_bytes, b'\x00')
+      let n = @io.check_status(
+        @io.read_raw(f.raw().inner(), buf, len=max_bytes),
+        "pty_slave_read",
+      )
+      if n == 0 {
+        raise @io.Closed
+      }
+      Bytes::from_array(buf[:n])
+    }
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Role, State] TypedPty::write_all_raw_checked(
+  self : TypedPty[Role, State],
+  data : BytesView,
+) -> Unit raise @io.IoError {
+  match self.endpoint {
+    Master(p) => p.write_all(data)
+    Slave(f) => {
+      guard f.is_open() else { raise @io.Closed }
+      if data.is_empty() {
+        return
+      }
+      let backing = data.data()
+      let base = data.start_offset()
+      let total = data.length()
+      let mut off = 0
+      for;; {
+        if off >= total {
+          break
+        }
+        let res = Ok(
+          @io.check_status(
+            @io.write_raw(
+              f.raw().inner(),
+              backing,
+              off=base + off,
+              len=total - off,
+            ),
+            "pty_slave_write",
+          ),
+        ) catch {
+          @io.WouldBlock => Err(@io.WouldBlock)
+          err => raise err
+        }
+        match res {
+          Ok(n) => {
+            if n <= 0 {
+              raise @io.Closed
+            }
+            off += n
+          }
+          Err(_) => {
+            let entry = @io.PollEntry::new(f.raw(), @io.POLL_OUT)
+            let _ = @io.poll_fds([entry], 1000)
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Role, State] TypedPty::resize_raw_checked(
+  self : TypedPty[Role, State],
+  cols : Int32,
+  rows : Int32,
+) -> Unit raise @io.IoError {
+  match self.endpoint {
+    Master(p) => p.resize(cols, rows)
+    Slave(_) => raise @io.InvalidArgument(reason="cannot resize slave PTY fd")
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Role, State] TypedPty::resize_winsize_raw_checked(
+  self : TypedPty[Role, State],
+  size : @pty.WinSize,
+) -> Unit raise @io.IoError {
+  match self.endpoint {
+    Master(p) => p.resize_winsize(size)
+    Slave(_) => raise @io.InvalidArgument(reason="cannot resize slave PTY fd")
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Role, State] TypedPty::winsize_raw_checked(
+  self : TypedPty[Role, State],
+) -> @pty.WinSize raise @io.IoError {
+  match self.endpoint {
+    Master(p) => p.winsize()
+    Slave(_) =>
+      raise @io.InvalidArgument(reason="cannot query winsize on slave PTY fd")
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Role, State] TypedPty::termios_raw_checked(
+  self : TypedPty[Role, State],
+) -> @pty.TermiosConfig raise @io.IoError {
+  match self.endpoint {
+    Master(p) => p.termios()
+    Slave(_) =>
+      raise @io.InvalidArgument(reason="cannot query termios on slave PTY fd")
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Role, State] TypedPty::set_termios_raw_checked(
+  self : TypedPty[Role, State],
+  cfg : @pty.TermiosConfig,
+) -> Unit raise @io.IoError {
+  match self.endpoint {
+    Master(p) => p.set_termios(cfg)
+    Slave(_) =>
+      raise @io.InvalidArgument(reason="cannot apply termios on slave PTY fd")
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Role, State] TypedPty::signal_raw_checked(
+  self : TypedPty[Role, State],
+  sig : Int32,
+) -> Unit raise @io.IoError {
+  match self.endpoint {
+    Master(p) => p.signal(sig)
+    Slave(_) => raise @io.InvalidArgument(reason="cannot signal slave PTY fd")
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Role, State] TypedPty::try_wait_raw_checked(
+  self : TypedPty[Role, State],
+) -> Int32? raise @io.IoError {
+  match self.endpoint {
+    Master(p) => p.try_wait()
+    Slave(_) => raise @io.InvalidArgument(reason="cannot wait on slave PTY fd")
+  }
+}
+
+///|
+/// Compile-time capability query lowering directly to `true` or `false`.
+#graft.monomorph
+pub fn[Role, State] TypedPty::can_read(self : TypedPty[Role, State]) -> Bool {
+  let _ = self
+  @tuple.const_bool[CanRead[Role, State]]()
+}
+
+///|
+/// Compile-time capability query lowering directly to `true` or `false`.
+#graft.monomorph
+pub fn[Role, State] TypedPty::can_write(self : TypedPty[Role, State]) -> Bool {
+  let _ = self
+  @tuple.const_bool[CanWrite[Role, State]]()
+}
+
+///|
+/// Compile-time capability query lowering directly to `true` or `false`.
+#graft.monomorph
+pub fn[Role, State] TypedPty::can_resize(self : TypedPty[Role, State]) -> Bool {
+  let _ = self
+  @tuple.const_bool[CanResize[Role, State]]()
+}
+
+///|
+/// Polls an `Open` PTY handle for readable input (`POLL_IN`) up to `timeout_ms`
+/// milliseconds. Fails compilation on `Closed`.
+#graft.monomorph
+pub fn[Role, State] TypedPty::poll_in(
+  self : TypedPty[Role, State],
+  timeout_ms : Int32,
+) -> ReadGate[Role, State, Bool] raise @io.IoError {
+  pty_poll_in(self, timeout_ms)
+}
+
+///|
+/// Reads up to `max_bytes` from an `Open` PTY handle. Fails compilation on `Closed`.
+#graft.monomorph
+pub fn[Role, State] TypedPty::read(
+  self : TypedPty[Role, State],
+  max_bytes~ : Int32 = 4096,
+) -> ReadGate[Role, State, Bytes] raise @io.IoError {
+  pty_read(self, max_bytes~)
+}
+
+///|
+/// Writes all bytes in `data` to an `Open` PTY handle. Fails compilation on `Closed`.
+#graft.monomorph
+pub fn[Role, State] TypedPty::write_all(
+  self : TypedPty[Role, State],
+  data : BytesView,
+) -> WriteGate[Role, State, Unit] raise @io.IoError {
+  pty_write_all(self, data)
+}
+
+///|
+/// Resizes an `Open` `MasterFd` PTY. Fails compilation on `SlaveFd` or `Closed`.
+#graft.monomorph
+pub fn[Role, State] TypedPty::resize(
+  self : TypedPty[Role, State],
+  cols : Int32,
+  rows : Int32,
+) -> ResizeGate[Role, State, Unit] raise @io.IoError {
+  pty_resize(self, cols, rows)
+}
+
+///|
+/// Queries `WinSize` from an `Open` `MasterFd` PTY. Fails compilation on `SlaveFd` or `Closed`.
+#graft.monomorph
+pub fn[Role, State] TypedPty::winsize(
+  self : TypedPty[Role, State],
+) -> ResizeGate[Role, State, @pty.WinSize] raise @io.IoError {
+  pty_winsize(self)
+}
+
+///|
+/// Queries `TermiosConfig` from an `Open` `MasterFd` PTY. Fails compilation on `SlaveFd` or `Closed`.
+#graft.monomorph
+pub fn[Role, State] TypedPty::termios(
+  self : TypedPty[Role, State],
+) -> ResizeGate[Role, State, @pty.TermiosConfig] raise @io.IoError {
+  pty_termios(self)
+}
+
+///|
+/// Signals the child process group of an `Open` `MasterFd` PTY.
+#graft.monomorph
+pub fn[Role, State] TypedPty::signal(
+  self : TypedPty[Role, State],
+  sig : Int32,
+) -> ResizeGate[Role, State, Unit] raise @io.IoError {
+  pty_signal(self, sig)
+}
+
+///|
+/// Non-blocking wait on the child process of an `Open` `MasterFd` PTY.
+#graft.monomorph
+pub fn[Role, State] TypedPty::try_wait(
+  self : TypedPty[Role, State],
+) -> ResizeGate[Role, State, Int32?] raise @io.IoError {
+  pty_try_wait(self)
+}
+
+///|
+/// Compile-time capability query lowering directly to `true` or `false`.
+#graft.monomorph
+pub fn[Role, State] can_read(_p : TypedPty[Role, State]) -> Bool {
+  @tuple.const_bool[CanRead[Role, State]]()
+}
+
+///|
+/// Compile-time capability query lowering directly to `true` or `false`.
+#graft.monomorph
+pub fn[Role, State] can_write(_p : TypedPty[Role, State]) -> Bool {
+  @tuple.const_bool[CanWrite[Role, State]]()
+}
+
+///|
+/// Compile-time capability query lowering directly to `true` or `false`.
+#graft.monomorph
+pub fn[Role, State] can_resize(_p : TypedPty[Role, State]) -> Bool {
+  @tuple.const_bool[CanResize[Role, State]]()
+}
+
+///|
+/// Polls an `Open` PTY handle for readable input (`POLL_IN`) up to `timeout_ms`
+/// milliseconds, returning `true` when ready before timeout. Fails compilation on `Closed`.
+#graft.monomorph
+pub fn[Role, State] pty_poll_in(
+  p : TypedPty[Role, State],
+  timeout_ms : Int32,
+) -> ReadGate[Role, State, Bool] raise @io.IoError {
+  #inline match CanRead[Role, State] {
+    true => p.poll_in_raw_checked(timeout_ms)
+    false => @graft.compile_error!("pty/typed::pty_poll_in: handle is Closed")
+  }
+}
+
+///|
+/// Reads up to `max_bytes` from an `Open` PTY handle. Fails compilation on `Closed`.
+#graft.monomorph
+pub fn[Role, State] pty_read(
+  p : TypedPty[Role, State],
+  max_bytes~ : Int32 = 4096,
+) -> ReadGate[Role, State, Bytes] raise @io.IoError {
+  #inline match CanRead[Role, State] {
+    true => p.read_raw_checked(max_bytes)
+    false => @graft.compile_error!("pty/typed::pty_read: handle is Closed")
+  }
+}
+
+///|
+/// Writes all bytes in `data` to an `Open` PTY handle. Fails compilation on `Closed`.
+#graft.monomorph
+pub fn[Role, State] pty_write_all(
+  p : TypedPty[Role, State],
+  data : BytesView,
+) -> WriteGate[Role, State, Unit] raise @io.IoError {
+  #inline match CanWrite[Role, State] {
+    true => p.write_all_raw_checked(data)
+    false => @graft.compile_error!("pty/typed::pty_write_all: handle is Closed")
+  }
+}
+
+///|
+/// Resizes an `Open` `MasterFd` PTY. Fails compilation on `SlaveFd` or `Closed`.
+#graft.monomorph
+pub fn[Role, State] pty_resize(
+  p : TypedPty[Role, State],
+  cols : Int32,
+  rows : Int32,
+) -> ResizeGate[Role, State, Unit] raise @io.IoError {
+  #inline match CanResize[Role, State] {
+    true => p.resize_raw_checked(cols, rows)
+    false =>
+      @graft.compile_error!(
+        "pty/typed::pty_resize requires an Open MasterFd handle",
+      )
+  }
+}
+
+///|
+/// Queries `WinSize` from an `Open` `MasterFd` PTY. Fails compilation on `SlaveFd` or `Closed`.
+#graft.monomorph
+pub fn[Role, State] pty_winsize(
+  p : TypedPty[Role, State],
+) -> ResizeGate[Role, State, @pty.WinSize] raise @io.IoError {
+  #inline match CanResize[Role, State] {
+    true => p.winsize_raw_checked()
+    false =>
+      @graft.compile_error!(
+        "pty/typed::pty_winsize requires an Open MasterFd handle",
+      )
+  }
+}
+
+///|
+/// Queries `TermiosConfig` from an `Open` `MasterFd` PTY. Fails compilation on `SlaveFd` or `Closed`.
+#graft.monomorph
+pub fn[Role, State] pty_termios(
+  p : TypedPty[Role, State],
+) -> ResizeGate[Role, State, @pty.TermiosConfig] raise @io.IoError {
+  #inline match CanResize[Role, State] {
+    true => p.termios_raw_checked()
+    false =>
+      @graft.compile_error!(
+        "pty/typed::pty_termios requires an Open MasterFd handle",
+      )
+  }
+}
+
+///|
+/// Signals the child process group of an `Open` `MasterFd` PTY.
+#graft.monomorph
+pub fn[Role, State] pty_signal(
+  p : TypedPty[Role, State],
+  sig : Int32,
+) -> ResizeGate[Role, State, Unit] raise @io.IoError {
+  #inline match CanResize[Role, State] {
+    true => p.signal_raw_checked(sig)
+    false =>
+      @graft.compile_error!(
+        "pty/typed::pty_signal requires an Open MasterFd handle",
+      )
+  }
+}
+
+///|
+/// Non-blocking wait on the child process of an `Open` `MasterFd` PTY.
+#graft.monomorph
+pub fn[Role, State] pty_try_wait(
+  p : TypedPty[Role, State],
+) -> ResizeGate[Role, State, Int32?] raise @io.IoError {
+  #inline match CanResize[Role, State] {
+    true => p.try_wait_raw_checked()
+    false =>
+      @graft.compile_error!(
+        "pty/typed::pty_try_wait requires an Open MasterFd handle",
+      )
+  }
+}
+
+///|
+/// Spawns a `TypedPty[MasterFd, Open]` sized by the ambient `SessionBudget`.
+pub fn spawn_configured(argv : Array[String], cwd? : String) using (
+  budget : SessionBudget,
+) -> TypedPty[MasterFd, Open] raise @io.IoError {
+  TypedPty::spawn_master(argv, cols=budget.cols, rows=budget.rows, cwd?)
+}
+
+///|
+/// Spawns a `@pty.PtySession` sized and buffered by the ambient `SessionBudget`.
+pub fn spawn_session_configured(argv : Array[String], cwd? : String) using (
+  budget : SessionBudget,
+) -> @pty.PtySession raise @io.IoError {
+  @pty.PtySession::spawn(
+    argv,
+    cols=budget.cols,
+    rows=budget.rows,
+    cwd?,
+    max_lines=budget.max_lines,
+  )
+}
+
+///|
+/// Polls a `@pty.PtySession` using the ambient `SessionBudget::poll_timeout_ms`.
+pub fn poll_session_configured(sess : @pty.PtySession) using (
+  budget : SessionBudget,
+) -> Array[@pty.PtyEvent] raise @io.IoError {
+  sess.poll_events(timeout_ms=budget.poll_timeout_ms)
+}
+
+///|
+/// Reads from an `Open` PTY handle using the ambient `SessionBudget::read_chunk`.
+#graft.monomorph
+pub fn[Role, State] read_configured(p : TypedPty[Role, State]) using (
+  budget : SessionBudget,
+) -> ReadGate[Role, State, Bytes] raise @io.IoError {
+  #inline match CanRead[Role, State] {
+    true => p.read_raw_checked(budget.read_chunk)
+    false =>
+      @graft.compile_error!("pty/typed::read_configured: handle is Closed")
+  }
+}
+
+///|
+/// Polls `sess` under the ambient `SessionBudget` until `target` line is observed,
+/// the child exits, or `budget.max_polls` rounds elapse.
+pub fn drain_until_line(sess : @pty.PtySession, target : String) using (
+  budget : SessionBudget,
+) -> #(
+  matched : Bool,
+  lines : Array[String],
+  title : String,
+  exit_code : Int32?,
+) raise @io.IoError {
+  let collected : Array[String] = []
+  let mut matched = false
+  let mut exit_code : Int32? = sess.exit_code()
+  for _ in 0..<budget.max_polls {
+    let events = poll_session_configured(sess)
+    for ev in events {
+      match ev {
+        @pty.Line(line) => {
+          collected.push(line)
+          if line == target {
+            matched = true
+          }
+        }
+        @pty.Exited(code) => exit_code = Some(code)
+        _ => ()
+      }
+    }
+    if matched || exit_code is Some(_) {
+      break
+    }
+  }
+  #(matched~, lines = collected, title = sess.title(), exit_code~)
+}

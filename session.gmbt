@@ -1,0 +1,321 @@
+///|
+/// High-level event emitted by `PtySession::poll_events`.
+#derive(Debug, Eq)
+pub(all) enum PtyEvent {
+  Output(Bytes)
+  Line(String)
+  TitleChanged(String)
+  Exited(Int32)
+}
+
+///|
+pub extend PtyEvent with Eq::{equal}
+
+///|
+/// Reusable configuration snapshot for spawning and polling a `PtySession`.
+#derive(Eq, Debug)
+pub(all) struct PtyConfig {
+  cols : Int32
+  rows : Int32
+  max_lines : Int32
+  poll_timeout_ms : Int32
+}
+
+///|
+pub extend PtyConfig with Eq::{equal}
+
+///|
+/// Returns the default `PtyConfig` (`80x24`, `2000` scrollback lines, `50ms` poll timeout).
+pub fn PtyConfig::default() -> PtyConfig {
+  { cols: 80, rows: 24, max_lines: 2000, poll_timeout_ms: 50, }
+}
+
+///|
+type Utf8Split = #(prefix_len : Int32, has_tail : Bool)
+
+///|
+/// Maps an ASCII letter `'a'..'z'` or `'A'..'Z'` to its terminal control byte
+/// (`0x01..0x1A`), e.g. `ctrl_byte('c') == Some(b'\x03')`.
+pub fn ctrl_byte(ch : Char) -> Byte? {
+  let code = ch.to_int()
+  if code >= 0 && code < ctrl_byte_lut.length() {
+    let mapped = ctrl_byte_lut[code]
+    if mapped != b'\x00' {
+      return Some(mapped)
+    }
+  }
+  None
+}
+
+///|
+/// High-level interactive PTY session combining `Pty` with
+/// `TerminalBuffer` for event-driven automation and embedded command runners.
+pub struct PtySession {
+  pty : Pty
+  buffer : TerminalBuffer
+  priv mut exited_code : Int32?
+  priv mut emitted_exit : Bool
+  priv mut utf8_tail : Bytes
+}
+
+///|
+pub fn PtySession::spawn(
+  argv : Array[String],
+  cols~ : Int32 = 80,
+  rows~ : Int32 = 24,
+  cwd? : String,
+  max_lines~ : Int32 = 2000,
+) -> PtySession raise @io.IoError {
+  let pty = Pty::spawn(argv, cols~, rows~, cwd?)
+  {
+    pty,
+    buffer: TerminalBuffer::new(max_lines~),
+    exited_code: None,
+    emitted_exit: false,
+    utf8_tail: b"",
+  }
+}
+
+///|
+pub fn PtySession::fd(self : PtySession) -> @io.RawFd {
+  self.pty.fd()
+}
+
+///|
+pub fn PtySession::pid(self : PtySession) -> Int32 {
+  self.pty.pid()
+}
+
+///|
+pub fn PtySession::lines(self : PtySession) -> Array[String] {
+  self.buffer.lines()
+}
+
+///|
+pub fn PtySession::current_line(self : PtySession) -> String {
+  self.buffer.current_line()
+}
+
+///|
+pub fn PtySession::title(self : PtySession) -> String {
+  self.buffer.title()
+}
+
+///|
+pub fn PtySession::is_exited(self : PtySession) -> Bool {
+  self.exited_code is Some(_)
+}
+
+///|
+pub fn PtySession::exit_code(self : PtySession) -> Int32? {
+  self.exited_code
+}
+
+///|
+pub fn PtySession::send_bytes(
+  self : PtySession,
+  data : BytesView,
+) -> Unit raise @io.IoError {
+  self.pty.write_all(data)
+}
+
+///|
+pub fn PtySession::send_text(
+  self : PtySession,
+  text : String,
+) -> Unit raise @io.IoError {
+  let encoded = @utf8.encode(text)
+  self.pty.write_all(encoded[:])
+}
+
+///|
+pub fn PtySession::send_line(
+  self : PtySession,
+  line : String,
+) -> Unit raise @io.IoError {
+  self.send_text(@fmt.format!("{}\n", line))
+}
+
+///|
+/// Sends a control character (`'a'..'z'` or `'A'..'Z'` -> `0x01..0x1A`).
+/// Returns `false` if `ch` is not an ASCII letter.
+pub fn PtySession::send_ctrl(
+  self : PtySession,
+  ch : Char,
+) -> Bool raise @io.IoError {
+  match ctrl_byte(ch) {
+    Some(b) => {
+      let arr = Bytes::from_array([b])
+      self.pty.write_all(arr[:])
+      true
+    }
+    None => false
+  }
+}
+
+///|
+pub fn PtySession::resize(
+  self : PtySession,
+  cols : Int32,
+  rows : Int32,
+) -> Unit raise @io.IoError {
+  self.pty.resize(cols, rows)
+}
+
+///|
+pub fn PtySession::signal(
+  self : PtySession,
+  sig : Int32,
+) -> Unit raise @io.IoError {
+  self.pty.signal(sig)
+}
+
+///|
+/// Finds the byte offset splitting complete leading UTF-8 sequences from a
+/// potentially incomplete trailing multi-byte sequence (0..3 bytes).
+fn utf8_complete_split(data : BytesView) -> Utf8Split {
+  let n = data.length()
+  if n == 0 {
+    return #(prefix_len = 0, has_tail = false)
+  }
+  let max_back = if n < 4 { n } else { 4 }
+  for back in 1..<=max_back {
+    let idx = n - back
+    let b = data[idx].to_int()
+    if (b & 0x80) == 0 {
+      return #(prefix_len = n, has_tail = false)
+    }
+    if (b & 0xC0) == 0xC0 {
+      let expected = if (b & 0xE0) == 0xC0 {
+        2
+      } else if (b & 0xF0) == 0xE0 {
+        3
+      } else if (b & 0xF8) == 0xF0 {
+        4
+      } else {
+        return #(prefix_len = n, has_tail = false)
+      }
+      let avail = n - idx
+      if avail < expected {
+        return #(prefix_len = idx, has_tail = true)
+      } else {
+        return #(prefix_len = n, has_tail = false)
+      }
+    }
+  }
+  #(prefix_len = n, has_tail = false)
+}
+
+///|
+fn emit_event(ev : PtyEvent) using (events : Array[PtyEvent]) -> Unit {
+  events.push(ev)
+}
+
+///|
+fn PtySession::feed_decoded_text(self : PtySession, text : String) using (
+  events : Array[PtyEvent],
+) -> Unit {
+  if text.is_empty() {
+    return
+  }
+  let #(lines~, title~) = self.buffer.feed_batch(text)
+  if title is Some(t) {
+    emit_event(.TitleChanged(t))
+  }
+  for line in lines {
+    emit_event(.Line(line))
+  }
+}
+
+///|
+/// Polls the PTY master fd for output and checks child exit status, returning
+/// decoded `PtyEvent`s (`Output`, clean `Line`, OSC `TitleChanged`, `Exited`).
+pub fn PtySession::poll_events(
+  self : PtySession,
+  timeout_ms~ : Int32 = 0,
+) -> Array[PtyEvent] raise @io.IoError {
+  let out : Array[PtyEvent] = []
+  given events : Array[PtyEvent] = out
+  let mut eof_seen = false
+  let fd = self.pty.fd()
+  if fd.inner() >= 0 && timeout_ms > 0 {
+    let entries = [@io.PollEntry::new(fd, @io.POLL_IN)]
+    let ready = @io.poll_fds(entries, timeout_ms) catch {
+      _ => 0
+    }
+    if ready > 0 {
+      let rev = entries[0].revents
+      if (rev & @io.POLL_IN) == 0 &&
+        (rev & (@io.POLL_HUP | @io.POLL_ERR | @io.POLL_NVAL)) != 0 {
+        eof_seen = true
+      }
+    }
+  }
+  if fd.inner() >= 0 {
+    for;; {
+      let chunk : Bytes = try {
+        self.pty.read_nonblocking()
+      } catch {
+        @io.WouldBlock => break
+        @io.Closed => {
+          eof_seen = true
+          break
+        }
+        err => raise err
+      }
+      if chunk.is_empty() {
+        break
+      }
+      emit_event(.Output(chunk))
+      let combined : Bytes = if self.utf8_tail.is_empty() {
+        chunk
+      } else {
+        let buf = Buffer(capacity=self.utf8_tail.length() + chunk.length())
+        buf.write_bytesview(self.utf8_tail[:])
+        buf.write_bytesview(chunk[:])
+        buf.to_bytes()
+      }
+      let view = combined[:]
+      let #(prefix_len = split, has_tail~) = utf8_complete_split(view)
+      if split > 0 {
+        let text = @utf8.decode_lossy(view[:split])
+        self.feed_decoded_text(text)
+      }
+      self.utf8_tail = if has_tail { view[split:].to_owned() } else { b"" }
+    }
+  }
+  if !self.emitted_exit {
+    let mut waited = self.pty.try_wait() catch {
+      _ => None
+    }
+    if waited is None && eof_seen && timeout_ms > 0 {
+      let mut remaining = timeout_ms
+      while waited is None && remaining > 0 {
+        let step = if remaining > 2 { 2 } else { remaining }
+        let _ = @io.poll_fds([], step) catch {
+          _ => 0
+        }
+        remaining -= step
+        waited = self.pty.try_wait() catch {
+          _ => None
+        }
+      }
+    }
+    if waited is Some(code) {
+      if !self.utf8_tail.is_empty() {
+        let text = @utf8.decode_lossy(self.utf8_tail[:])
+        self.utf8_tail = b""
+        self.feed_decoded_text(text)
+      }
+      self.exited_code = Some(code)
+      self.emitted_exit = true
+      emit_event(.Exited(code))
+    }
+  }
+  out
+}
+
+///|
+pub fn PtySession::close(self : PtySession) -> Unit {
+  self.pty.close()
+}

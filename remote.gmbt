@@ -1,0 +1,159 @@
+///|
+const RemoteDefinitions = @pty_gen.remote_specs! {
+  Tmux | "tmux" | "tmux terminal multiplexer.";
+  Zellij | "zellij" | "Zellij terminal workspace.";
+  Kitty | "kitty" | "kitty terminal emulator remote control.";
+  WezTerm | "wezterm" | "WezTerm CLI remote control.";
+}
+
+///|
+type ArgvAppend = #(separator : String?, items : Array[String])
+
+///|
+fn push_flag_if_present(
+  cmd : Array[String],
+  flag : String,
+  value : String,
+) -> Unit {
+  if !value.is_empty() {
+    cmd.push(flag)
+    cmd.push(value)
+  }
+}
+
+///|
+fn append_trailing_argv(cmd : Array[String], spec : ArgvAppend) -> Unit {
+  let #(separator~, items~) = spec
+  if items.is_empty() {
+    return
+  }
+  if separator is Some(sep) {
+    cmd.push(sep)
+  }
+  for a in items {
+    cmd.push(a)
+  }
+}
+
+///|
+/// Builds a safe, shell-free `argv` to send text to a terminal pane/tab.
+pub fn build_send_text_argv(
+  kind : TerminalRemoteKind,
+  text : String,
+  target~ : String = "",
+) -> Array[String] {
+  let bin = kind.binary_name()
+  match kind {
+    Tmux => {
+      let cmd = [bin, "send-keys"]
+      push_flag_if_present(cmd, "-t", target)
+      cmd.push("-l")
+      cmd.push(text)
+      cmd
+    }
+    Zellij => [bin, "action", "write-chars", text]
+    Kitty => {
+      let cmd = [bin, "@", "send-text"]
+      push_flag_if_present(cmd, "--match", target)
+      cmd.push(text)
+      cmd
+    }
+    WezTerm => {
+      let cmd = [bin, "cli", "send-text"]
+      push_flag_if_present(cmd, "--pane-id", target)
+      cmd.push("--no-paste")
+      cmd.push(text)
+      cmd
+    }
+  }
+}
+
+///|
+/// Builds a safe, shell-free `argv` to open a new tab running optional `argv`.
+pub fn build_new_tab_argv(
+  kind : TerminalRemoteKind,
+  argv~ : Array[String] = [],
+  cwd~ : String = "",
+) -> Array[String] {
+  let bin = kind.binary_name()
+  match kind {
+    Tmux => {
+      let cmd = [bin, "new-window"]
+      push_flag_if_present(cmd, "-c", cwd)
+      append_trailing_argv(cmd, #(separator = None, items = argv))
+      cmd
+    }
+    Zellij => {
+      let cmd = [bin, "action", "new-tab"]
+      push_flag_if_present(cmd, "--cwd", cwd)
+      cmd
+    }
+    Kitty => {
+      let cmd = [bin, "@", "launch", "--type=tab"]
+      push_flag_if_present(cmd, "--cwd", cwd)
+      append_trailing_argv(cmd, #(separator = None, items = argv))
+      cmd
+    }
+    WezTerm => {
+      let cmd = [bin, "cli", "spawn"]
+      push_flag_if_present(cmd, "--cwd", cwd)
+      append_trailing_argv(cmd, #(separator = Some("--"), items = argv))
+      cmd
+    }
+  }
+}
+
+///|
+/// Builds a safe, shell-free `argv` to split the active pane.
+pub fn build_split_pane_argv(
+  kind : TerminalRemoteKind,
+  vertical~ : Bool = false,
+  argv~ : Array[String] = [],
+) -> Array[String] {
+  let bin = kind.binary_name()
+  match kind {
+    Tmux => {
+      let cmd = [bin, "split-window", if vertical { "-v" } else { "-h" }]
+      append_trailing_argv(cmd, #(separator = None, items = argv))
+      cmd
+    }
+    Zellij =>
+      [
+        bin,
+        "action",
+        "new-pane",
+        "--direction",
+        if vertical { "down" } else { "right" },
+      ]
+    Kitty => {
+      let cmd = [
+        bin,
+        "@",
+        "launch",
+        "--location",
+        if vertical { "hsplit" } else { "vsplit" },
+      ]
+      append_trailing_argv(cmd, #(separator = None, items = argv))
+      cmd
+    }
+    WezTerm => {
+      let cmd = [
+        bin,
+        "cli",
+        "split-pane",
+        if vertical { "--bottom" } else { "--right" },
+      ]
+      append_trailing_argv(cmd, #(separator = Some("--"), items = argv))
+      cmd
+    }
+  }
+}
+
+///|
+/// Executes a remote-control `argv` safely via `posix_spawnp` (no shell).
+pub fn run_remote_command(argv : Array[String]) -> (
+  Int32,
+  String,
+) raise @io.IoError {
+  @process.run_command_capture(argv)
+}

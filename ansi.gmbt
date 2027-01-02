@@ -1,0 +1,225 @@
+///|
+const AnsiLimits = @pty_gen.pty_constants! {
+  MAX_OSC_LEN | Int32 | 4096 | "Maximum accumulated OSC payload length in characters.";
+  CSI_FINAL_MIN | Int32 | 0x40 | "First ASCII CSI final byte ('@').";
+  CSI_FINAL_MAX | Int32 | 0x7E | "Last ASCII CSI final byte ('~').";
+}
+
+///|
+const CtrlByteTable = @pty_gen.ctrl_table! { ctrl_byte_lut }
+
+///|
+priv enum ParseMode {
+  Ground
+  Esc
+  Csi
+  Osc
+  OscEsc
+}
+
+///|
+type FeedBatch = #(lines : Array[String], title : String?)
+
+///|
+fn is_csi_final(ch : Char) -> Bool {
+  let c = ch.to_int()
+  c >= CSI_FINAL_MIN && c <= CSI_FINAL_MAX
+}
+
+///|
+/// Strips ANSI CSI (`ESC [ ...`), OSC (`ESC ] ... BEL` / `ESC \`), and
+/// two-byte escape sequences from `s`.
+pub fn strip_ansi(s : String) -> String {
+  let out = StringBuilder()
+  let mut mode : ParseMode = .Ground
+  for ch in s {
+    match mode {
+      Ground => if ch == '\u001b' { mode = .Esc } else { out.write_char(ch) }
+      Esc =>
+        if ch == '[' {
+          mode = .Csi
+        } else if ch == ']' { mode = .Osc } else { mode = .Ground }
+      Csi => if is_csi_final(ch) { mode = .Ground }
+      Osc =>
+        if ch == '\u0007' {
+          mode = .Ground
+        } else if ch == '\u001b' {
+          mode = .OscEsc
+        }
+      OscEsc => mode = .Ground
+    }
+  }
+  out.to_string()
+}
+
+///|
+/// Stateful ANSI/OSC stream processor and ring-buffered line accumulator.
+/// Handles `\r\n`, `\n`, `\r` in-place overwrites, backspace, CSI stripping,
+/// and OSC 0/2 window title extraction across chunk boundaries.
+struct TerminalBuffer {
+  max_lines : Int32
+  lines_buf : @deque.Deque[String]
+  current : Array[Char]
+  mut pending_cr : Bool
+  mut mode : ParseMode
+  osc_buf : StringBuilder
+  mut osc_len : Int32
+  mut title_val : String
+}
+
+///|
+pub fn TerminalBuffer::new(max_lines~ : Int32 = 2000) -> TerminalBuffer {
+  let cap = if max_lines <= 0 { 1 } else { max_lines }
+  {
+    max_lines: cap,
+    lines_buf: @deque.Deque([]),
+    current: [],
+    pending_cr: false,
+    mode: .Ground,
+    osc_buf: StringBuilder(),
+    osc_len: 0,
+    title_val: "",
+  }
+}
+
+///|
+fn chars_to_string(xs : Array[Char]) -> String {
+  let sb = StringBuilder()
+  for ch in xs {
+    sb.write_char(ch)
+  }
+  sb.to_string()
+}
+
+///|
+fn TerminalBuffer::push_completed_line(self : TerminalBuffer) using (
+  emitted : Array[String],
+) -> Unit {
+  let line = chars_to_string(self.current)
+  self.current.clear()
+  self.lines_buf.push_back(line)
+  if self.lines_buf.length() > self.max_lines {
+    let _ = self.lines_buf.pop_front()
+  }
+  emitted.push(line)
+}
+
+///|
+fn TerminalBuffer::finalize_osc(self : TerminalBuffer) -> String? {
+  let raw = self.osc_buf.to_string()
+  self.osc_buf.reset()
+  self.osc_len = 0
+  if (raw.has_prefix("0;") || raw.has_prefix("2;")) && raw.length() >= 2 {
+    let next_title = raw.clamped_view(start=2, end=raw.length()).to_owned()
+    if next_title != self.title_val {
+      self.title_val = next_title
+      return Some(next_title)
+    }
+  }
+  None
+}
+
+///|
+fn TerminalBuffer::feed_batch(
+  self : TerminalBuffer,
+  text : String,
+) -> FeedBatch {
+  let emitted_buf : Array[String] = []
+  given emitted : Array[String] = emitted_buf
+  let mut new_title : String? = None
+  for ch in text {
+    match self.mode {
+      Ground =>
+        if ch == '\u001b' {
+          self.mode = .Esc
+        } else if ch == '\n' {
+          self.pending_cr = false
+          self.push_completed_line()
+        } else if ch == '\r' {
+          self.pending_cr = true
+        } else if ch == '\b' {
+          if self.pending_cr {
+            self.current.clear()
+            self.pending_cr = false
+          }
+          if !self.current.is_empty() {
+            let _ = self.current.pop()
+          }
+        } else if ch >= ' ' || ch == '\t' {
+          if self.pending_cr {
+            self.current.clear()
+            self.pending_cr = false
+          }
+          self.current.push(ch)
+        }
+      Esc =>
+        if ch == '[' {
+          self.mode = .Csi
+        } else if ch == ']' {
+          self.osc_buf.reset()
+          self.osc_len = 0
+          self.mode = .Osc
+        } else {
+          self.mode = .Ground
+        }
+      Csi => if is_csi_final(ch) { self.mode = .Ground }
+      Osc =>
+        if ch == '\u0007' {
+          if self.finalize_osc() is Some(t) {
+            new_title = Some(t)
+          }
+          self.mode = .Ground
+        } else if ch == '\u001b' {
+          self.mode = .OscEsc
+        } else if self.osc_len < MAX_OSC_LEN {
+          self.osc_buf.write_char(ch)
+          self.osc_len += 1
+        }
+      OscEsc =>
+        if ch == '\\' {
+          if self.finalize_osc() is Some(t) {
+            new_title = Some(t)
+          }
+          self.mode = .Ground
+        } else {
+          self.mode = .Ground
+        }
+    }
+  }
+  #(lines = emitted_buf, title = new_title)
+}
+
+///|
+/// Feeds a UTF-8 text chunk into the buffer, returning `(completed_lines, new_title)`.
+pub fn TerminalBuffer::feed_text(self : TerminalBuffer, text : String) -> (
+  Array[String],
+  String?,
+) {
+  let #(lines~, title~) = self.feed_batch(text)
+  (lines, title)
+}
+
+///|
+pub fn TerminalBuffer::lines(self : TerminalBuffer) -> Array[String] {
+  self.lines_buf.to_array()
+}
+
+///|
+pub fn TerminalBuffer::current_line(self : TerminalBuffer) -> String {
+  chars_to_string(self.current)
+}
+
+///|
+pub fn TerminalBuffer::title(self : TerminalBuffer) -> String {
+  self.title_val
+}
+
+///|
+pub fn TerminalBuffer::clear(self : TerminalBuffer) -> Unit {
+  self.lines_buf.clear()
+  self.current.clear()
+  self.pending_cr = false
+  self.osc_buf.reset()
+  self.osc_len = 0
+  self.mode = .Ground
+}

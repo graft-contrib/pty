@@ -1,0 +1,305 @@
+///|
+/// Typed terminal configuration inspection, validation, and patching over
+/// `FromStruct[T]`, `All[R, TermField]`, `Patch[T]`, and ambient
+/// `using`/`given` `@pty.WinSize` / `@pty.TermiosConfig` contexts.
+
+///|
+/// Optional-field patch row for any accessible `pub(all) struct` `T`.
+pub type Patch[T] = @tuple.Map[@tuple.FromStruct[T], Option[_]]
+
+///|
+fn[R : NamedTuple] apply_row_patch(
+  base : R,
+  patch : @tuple.Map[R, Option[_]],
+) -> R {
+  #inline match R {
+    #() => #()
+    #(K : V, ..Rest) => {
+      let (b, rest_b) = @tuple.split_head(base)
+      let (p, rest_p) = @tuple.split_head(patch)
+      let v : V = match p {
+        Some(next) => next
+        None => b
+      }
+      @tuple.cons_named[K](v, apply_row_patch[Rest](rest_b, rest_p))
+    }
+  }
+}
+
+///|
+fn[T] apply_struct_patch(base : T, patch : Patch[T]) -> T {
+  #inline match @tuple.FromStruct[T] {
+    R : NamedTuple =>
+      @tuple.to_struct[T](apply_row_patch[R](@tuple.from_struct(base), patch))
+    _ =>
+      @graft.compile_error!(
+        "pty/typed::apply_struct_patch requires an accessible pub(all) struct",
+      )
+  }
+}
+
+///|
+/// Trait implemented by terminal configuration field types (`Int32`, `Bool`,
+/// `String`) for compile-time-checked row inspection and validation via
+/// `All[FromStruct[T], TermField]`.
+pub(open) trait TermField {
+  format_term_field(Self) -> String
+  validate_term_field(Self, name : String) -> Unit raise @io.IoError
+}
+
+///|
+pub impl TermField for Int32 with format_term_field(self) {
+  self.to_string()
+}
+
+///|
+pub impl TermField for Int32 with validate_term_field(
+  self,
+  name,
+) -> Unit raise @io.IoError {
+  if self < 0 {
+    raise @io.InvalidArgument(
+      reason="terminal field `\{name}` must be non-negative, got \{self}",
+    )
+  }
+}
+
+///|
+pub impl TermField for Bool with format_term_field(self) {
+  if self {
+    "on"
+  } else {
+    "off"
+  }
+}
+
+///|
+pub impl TermField for Bool with validate_term_field(_self, _name) {
+  ()
+}
+
+///|
+pub impl TermField for String with format_term_field(self) {
+  self
+}
+
+///|
+pub impl TermField for String with validate_term_field(_self, _name) {
+  ()
+}
+
+///|
+#doc(hidden)
+pub fn[V : TermField] format_term_entry(name : String, value : V) -> #(
+  key : String,
+  value : String,
+) {
+  #(key = name, value = TermField::format_term_field(value))
+}
+
+///|
+#doc(hidden)
+pub fn[V : TermField] validate_term_entry(
+  name : String,
+  value : V,
+) -> Unit raise @io.IoError {
+  TermField::validate_term_field(value, name)
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple] collect_term_row_entries(
+  row : R,
+  out : Array[#(key : String, value : String)],
+) -> Unit where All[R, TermField] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (head, tail) : (V, Rest) = @tuple.split_head(row)
+      out.push(format_term_entry(@tuple.label_name[K](), head))
+      collect_term_row_entries[Rest](tail, out)
+    }
+  }
+}
+
+///|
+#doc(hidden)
+#graft.monomorph
+pub fn[R : NamedTuple] validate_term_row(
+  row : R,
+) -> Unit raise @io.IoError where All[R, TermField] {
+  #inline match R {
+    #() => ()
+    #(K : V, ..Rest) => {
+      let (head, tail) : (V, Rest) = @tuple.split_head(row)
+      validate_term_entry(@tuple.label_name[K](), head)
+      validate_term_row[Rest](tail)
+    }
+  }
+}
+
+///|
+/// Formats every field of a `NamedTuple` row `R` into `#(key, value)` pairs,
+/// requiring every field to satisfy `TermField` at compile time.
+#graft.monomorph
+pub fn[R : NamedTuple] inspect_term_row(row : R) -> Array[#(
+  key : String,
+  value : String,
+)] where All[R, TermField] {
+  let out : Array[#(key : String, value : String)] = []
+  collect_term_row_entries[R](row, out)
+  out
+}
+
+///|
+/// Formats every field of any accessible `pub(all) struct` `T` (such as
+/// `@pty.WinSize` or `@pty.TermiosConfig`) into `#(key, value)` pairs via
+/// `FromStruct[T]` + `All[FromStruct[T], TermField]`.
+#graft.monomorph
+pub fn[T] inspect_term_config(cfg : T) -> Array[#(
+  key : String,
+  value : String,
+)] where All[FromStruct[T], TermField] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => inspect_term_row[R](@tuple.from_struct(cfg))
+    _ =>
+      @graft.compile_error!(
+        "pty/typed::inspect_term_config requires an accessible pub(all) struct",
+      )
+  }
+}
+
+///|
+/// Validates every field of any accessible `pub(all) struct` `T` using
+/// `FromStruct[T]` + `All[FromStruct[T], TermField]`.
+#graft.monomorph
+pub fn[T] validate_term_config(
+  cfg : T,
+) -> Unit raise @io.IoError where All[FromStruct[T], TermField] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => validate_term_row[R](@tuple.from_struct(cfg))
+    _ =>
+      @graft.compile_error!(
+        "pty/typed::validate_term_config requires an accessible pub(all) struct",
+      )
+  }
+}
+
+///|
+/// Applies a typed `Patch[T]` onto `base` for any accessible
+/// `pub(all) struct` `T` (`@pty.WinSize`, `@pty.TermiosConfig`, or custom
+/// config structs), verifying all field types via `All[FromStruct[T], TermField]`.
+#graft.monomorph
+pub fn[T] patch_term_config(
+  base : T,
+  patch : Patch[T],
+) -> T where All[FromStruct[T], TermField] {
+  #inline match FromStruct[T] {
+    R : NamedTuple => {
+      let _ = @tuple.size_of[R]()
+      apply_struct_patch(base, patch)
+    }
+    _ =>
+      @graft.compile_error!(
+        "pty/typed::patch_term_config requires an accessible pub(all) struct",
+      )
+  }
+}
+
+///|
+/// Returns the field names of accessible `pub(all) struct` `T` at compile time.
+#graft.monomorph
+pub fn[T] term_config_fields() -> Array[String] {
+  @tuple.struct_field_names[T]()
+}
+
+///|
+#doc(hidden)
+pub fn[Role, State] apply_winsize_checked(
+  p : TypedPty[Role, State],
+  size : @pty.WinSize,
+) -> @pty.WinSize raise @io.IoError {
+  p.resize_winsize_raw_checked(size)
+  size
+}
+
+///|
+#doc(hidden)
+pub fn[Role, State] apply_termios_checked(
+  p : TypedPty[Role, State],
+  cfg : @pty.TermiosConfig,
+) -> @pty.TermiosConfig raise @io.IoError {
+  p.set_termios_raw_checked(cfg)
+  cfg
+}
+
+///|
+/// Patches `base : @pty.WinSize` with a typed `Patch[@pty.WinSize]`,
+/// validates and applies `TIOCSWINSZ` to an `Open` `MasterFd`, and returns the
+/// applied `WinSize`. Fails compilation on `SlaveFd` or `Closed`.
+#graft.monomorph
+pub fn[Role, State] apply_winsize_patch(
+  p : TypedPty[Role, State],
+  base : @pty.WinSize,
+  patch : Patch[@pty.WinSize],
+) -> ResizeGate[Role, State, @pty.WinSize] raise @io.IoError {
+  #inline match CanResize[Role, State] {
+    true => apply_winsize_checked(p, apply_struct_patch(base, patch))
+    false =>
+      @graft.compile_error!(
+        "pty/typed::apply_winsize_patch requires an Open MasterFd handle",
+      )
+  }
+}
+
+///|
+/// Patches `base : @pty.TermiosConfig` with a typed `Patch[@pty.TermiosConfig]`,
+/// applies `TCSETS` to an `Open` `MasterFd`, and returns the applied config.
+/// Fails compilation on `SlaveFd` or `Closed`.
+#graft.monomorph
+pub fn[Role, State] apply_termios_patch(
+  p : TypedPty[Role, State],
+  base : @pty.TermiosConfig,
+  patch : Patch[@pty.TermiosConfig],
+) -> ResizeGate[Role, State, @pty.TermiosConfig] raise @io.IoError {
+  #inline match CanResize[Role, State] {
+    true => apply_termios_checked(p, apply_struct_patch(base, patch))
+    false =>
+      @graft.compile_error!(
+        "pty/typed::apply_termios_patch requires an Open MasterFd handle",
+      )
+  }
+}
+
+///|
+/// Applies the ambient `@pty.WinSize` (`using (size : @pty.WinSize)`) to an
+/// `Open` `MasterFd` handle.
+#graft.monomorph
+pub fn[Role, State] apply_ambient_winsize(p : TypedPty[Role, State]) using (
+  size : @pty.WinSize,
+) -> ResizeGate[Role, State, @pty.WinSize] raise @io.IoError {
+  #inline match CanResize[Role, State] {
+    true => apply_winsize_checked(p, size)
+    false =>
+      @graft.compile_error!(
+        "pty/typed::apply_ambient_winsize requires an Open MasterFd handle",
+      )
+  }
+}
+
+///|
+/// Applies the ambient `@pty.TermiosConfig` (`using (termios : @pty.TermiosConfig)`)
+/// to an `Open` `MasterFd` handle.
+#graft.monomorph
+pub fn[Role, State] apply_ambient_termios(p : TypedPty[Role, State]) using (
+  termios : @pty.TermiosConfig,
+) -> ResizeGate[Role, State, @pty.TermiosConfig] raise @io.IoError {
+  #inline match CanResize[Role, State] {
+    true => apply_termios_checked(p, termios)
+    false =>
+      @graft.compile_error!(
+        "pty/typed::apply_ambient_termios requires an Open MasterFd handle",
+      )
+  }
+}

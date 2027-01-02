@@ -1,0 +1,13 @@
+import {
+  "graft-contrib/pty",
+  "graft-contrib/unix/io",
+}
+
+import {
+  "graft-contrib/unix/process",
+  "moonbitlang/core/encoding/utf8",
+} for "test"
+
+pkgtype(kind: "library")
+
+supported_targets = "native"

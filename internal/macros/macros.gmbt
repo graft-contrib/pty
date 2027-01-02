@@ -1,0 +1,394 @@
+///|
+/// All-target `graft/vm` codegen macros for `graft-contrib/pty`.
+///
+/// Generates:
+/// - `@pty_gen.pty_constants!`: validated POSIX ioctl, termios, and errno
+///   constants with duplicate and literal validation.
+/// - `@pty_gen.remote_specs!`: `TerminalRemoteKind` enum and `binary_name`
+///   method with duplicate variant and binary validation.
+/// - `@pty_gen.ctrl_table!`: compile-time 128-entry ASCII control-byte lookup
+///   table for zero-branch `ctrl_byte` mapping.
+
+///|
+type ConstEntry = #(
+  name : String,
+  ty : String,
+  val_stx : @elab.Syntax,
+  doc : String,
+)
+
+///|
+type RemoteEntry = #(variant : String, binary : String, doc : String)
+
+///|
+fn[T] fail_diag(
+  msg : String,
+  span~ : @elab.Span = @elab.Span::empty(),
+  note? : String,
+  help? : (String, String),
+) -> T raise @elab.ElabFail {
+  let mut d = @elab.Diag::error(msg, span~)
+  if note is Some(n) {
+    d = d.with_note(n)
+  }
+  if help is Some((hmsg, repl)) {
+    d = d.with_suggestion(
+      @elab.Suggestion::{
+        message: hmsg,
+        replacement: repl,
+        span,
+        applicability: @elab.SuggestionApplicability::MachineApplicable,
+      },
+    )
+  }
+  raise @elab.ElabFail::Failed(d)
+}
+
+///|
+fn body_syntax(raw : String, span : @elab.Span) -> @elab.Syntax {
+  @elab.Syntax::from_raw(
+    raw,
+    span=@elab.Span::new(span.origin, span.start, span.start + raw.length()),
+  )
+}
+
+///|
+fn is_valid_int_literal(raw : String) -> Bool {
+  let s = raw.trim().to_owned()
+  if s.is_empty() {
+    return false
+  }
+  let mut end = s.length()
+  if end >= 2 &&
+    s.code_unit_at(end - 2).to_int() == 'U'.to_int() &&
+    s.code_unit_at(end - 1).to_int() == 'L'.to_int() {
+    end -= 2
+  } else if end >= 1 &&
+    (s.code_unit_at(end - 1).to_int() == 'U'.to_int() ||
+      s.code_unit_at(end - 1).to_int() == 'L'.to_int()) {
+    end -= 1
+  }
+  if end <= 0 {
+    return false
+  }
+  let body = s.clamped_view(start=0, end~).to_owned()
+  if body.has_prefix("0x") || body.has_prefix("0X") {
+    let hex = body.clamped_view(start=2, end=body.length()).to_owned()
+    if hex.is_empty() {
+      return false
+    }
+    for i in 0..<hex.length() {
+      let c = hex.code_unit_at(i).to_int()
+      let ok = (c >= '0'.to_int() && c <= '9'.to_int()) ||
+        (c >= 'a'.to_int() && c <= 'f'.to_int()) ||
+        (c >= 'A'.to_int() && c <= 'F'.to_int()) ||
+        c == '_'.to_int()
+      if !ok {
+        return false
+      }
+    }
+    true
+  } else if body.has_prefix("0o") || body.has_prefix("0O") {
+    let oct = body.clamped_view(start=2, end=body.length()).to_owned()
+    if oct.is_empty() {
+      return false
+    }
+    for i in 0..<oct.length() {
+      let c = oct.code_unit_at(i).to_int()
+      if !((c >= '0'.to_int() && c <= '7'.to_int()) || c == '_'.to_int()) {
+        return false
+      }
+    }
+    true
+  } else {
+    for i in 0..<body.length() {
+      let c = body.code_unit_at(i).to_int()
+      if !((c >= '0'.to_int() && c <= '9'.to_int()) || c == '_'.to_int()) {
+        return false
+      }
+    }
+    true
+  }
+}
+
+///|
+fn parse_const_entry(entry : @elab.Syntax) -> ConstEntry raise @elab.ElabFail {
+  let parts = entry.split_top_level("|")
+  if parts.length() != 4 {
+    fail_diag(
+      "expected `NAME | Type | value | \"doc\"`, got `\{entry.raw}`",
+      span=entry.span,
+    )
+  }
+  guard parts[0].as_ident() is Some(id) else {
+    fail_diag(
+      "invalid constant identifier `\{parts[0].raw.trim().to_owned()}`",
+      span=parts[0].span,
+    )
+  }
+  let name = id.name
+  let ty = parts[1].raw.trim().to_owned()
+  let raw_val = parts[2].raw.trim().to_owned()
+  if ty != "Int32" && ty != "UInt32" && ty != "UInt64" {
+    fail_diag(
+      "unsupported constant type `\{ty}` for `\{name}`",
+      span=parts[1].span,
+    )
+  }
+  if !is_valid_int_literal(raw_val) {
+    fail_diag(
+      "invalid numeric literal `\{raw_val}` for `\{name}`",
+      span=parts[2].span,
+    )
+  }
+  guard parts[3].as_str_lit() is Some(doc) else {
+    fail_diag("expected quoted doc string for `\{name}`", span=parts[3].span)
+  }
+  let val_stx = body_syntax(raw_val, parts[2].span)
+  #(name~, ty~, val_stx~, doc~)
+}
+
+///|
+#graft.decl_elab("pty_constants")
+pub fn macro_pty_constants(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(raw_body~, span~, ..) else {
+    fail_diag("@pty_gen.pty_constants! must be used in a `const` declaration")
+  }
+  let entries = body_syntax(raw_body, span).split_top_level(";")
+  if entries.is_empty() {
+    fail_diag(
+      "@pty_gen.pty_constants! requires at least one `NAME | Type | value | \"doc\";` entry",
+      span~,
+    )
+  }
+  let seen : Array[String] = []
+  let items : Array[@elab.Quote] = []
+  for entry in entries {
+    let spec = parse_const_entry(entry)
+    if seen.contains(spec.name) {
+      fail_diag(
+        "duplicate constant `\{spec.name}` in @pty_gen.pty_constants!",
+        span=entry.span,
+      )
+    }
+    seen.push(spec.name)
+    let doc = @elab.Quote::doc(spec.doc)
+    let name_id = @elab.Ident::raw(spec.name)
+    let ty_id = @elab.Ident::raw(spec.ty)
+    let val_stx = spec.val_stx
+    items.push(
+      @graft.quote! {
+        $doc
+        const $name_id : $ty_id = $val_stx
+      },
+    )
+  }
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="pty_constants (\{seen.length()} consts)",
+  )
+}
+
+///|
+fn parse_remote_entry(
+  entry : @elab.Syntax,
+) -> RemoteEntry raise @elab.ElabFail {
+  let parts = entry.split_top_level("|")
+  if parts.length() != 3 {
+    fail_diag(
+      "expected `Variant | \"binary\" | \"doc\"`, got `\{entry.raw}`",
+      span=entry.span,
+    )
+  }
+  guard parts[0].as_ident() is Some(id) else {
+    fail_diag(
+      "invalid remote variant name `\{parts[0].raw.trim().to_owned()}`",
+      span=parts[0].span,
+    )
+  }
+  let variant = id.name
+  guard parts[1].as_str_lit() is Some(binary) else {
+    fail_diag(
+      "expected quoted binary name for `\{variant}`",
+      span=parts[1].span,
+    )
+  }
+  if binary.is_empty() {
+    fail_diag(
+      "binary name for `\{variant}` must not be empty",
+      span=parts[1].span,
+    )
+  }
+  guard parts[2].as_str_lit() is Some(doc) else {
+    fail_diag("expected quoted doc string for `\{variant}`", span=parts[2].span)
+  }
+  #(variant~, binary~, doc~)
+}
+
+///|
+#graft.decl_elab("remote_specs")
+pub fn macro_remote_specs(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(raw_body~, span~, ..) else {
+    fail_diag("@pty_gen.remote_specs! must be used in a `const` declaration")
+  }
+  let entries = body_syntax(raw_body, span).split_top_level(";")
+  if entries.is_empty() {
+    fail_diag(
+      "@pty_gen.remote_specs! requires at least one `Variant | \"binary\" | \"doc\";` entry",
+      span~,
+    )
+  }
+  let specs : Array[RemoteEntry] = []
+  let seen_variants : Array[String] = []
+  let seen_binaries : Array[String] = []
+  for entry in entries {
+    let spec = parse_remote_entry(entry)
+    if seen_variants.contains(spec.variant) {
+      fail_diag(
+        "duplicate remote variant `\{spec.variant}` in @pty_gen.remote_specs!",
+        span=entry.span,
+      )
+    }
+    if seen_binaries.contains(spec.binary) {
+      fail_diag(
+        "duplicate remote binary `\{spec.binary}` in @pty_gen.remote_specs!",
+        span=entry.span,
+      )
+    }
+    seen_variants.push(spec.variant)
+    seen_binaries.push(spec.binary)
+    specs.push(spec)
+  }
+  let enum_doc = @elab.Quote::doc(
+    "Supported terminal multiplexers and emulators for unified remote control.",
+  )
+  let variant_quotes : Array[@elab.Quote] = []
+  let arm_quotes : Array[@elab.Quote] = []
+  for s in specs {
+    let v_doc = @elab.Quote::doc(s.doc)
+    let v_id = @elab.Ident::raw(s.variant)
+    let bin_lit = @elab.Lit::str(s.binary)
+    variant_quotes.push(
+      @graft.quote! {
+        $v_doc
+        $v_id
+      },
+    )
+    arm_quotes.push(@graft.quote! { $v_id => $bin_lit })
+  }
+  let bin_doc = @elab.Quote::doc(
+    "Returns the executable name invoked for `self`.",
+  )
+  let items : Array[@elab.Quote] = [
+    @graft.quote! {
+      $enum_doc
+      #derive(Debug, Eq)
+      pub(all) enum TerminalRemoteKind {
+        $*(variant_quotes, "\n")
+      }
+    },
+    @graft.quote! { pub extend TerminalRemoteKind with Eq::{equal} },
+    @graft.quote! {
+      $bin_doc
+      pub fn TerminalRemoteKind::binary_name(self : TerminalRemoteKind) -> String {
+        match self {
+          $*(arm_quotes, "\n")
+        }
+      }
+    },
+  ]
+  @elab.DeclOut::items(
+    @elab.Quote::items(items),
+    detail="remote_specs (\{specs.length()} kinds)",
+  )
+}
+
+///|
+fn ctrl_byte_lit(v : Int) -> @elab.Quote {
+  match v {
+    0 => @graft.quote! { b'\x00' }
+    1 => @graft.quote! { b'\x01' }
+    2 => @graft.quote! { b'\x02' }
+    3 => @graft.quote! { b'\x03' }
+    4 => @graft.quote! { b'\x04' }
+    5 => @graft.quote! { b'\x05' }
+    6 => @graft.quote! { b'\x06' }
+    7 => @graft.quote! { b'\x07' }
+    8 => @graft.quote! { b'\x08' }
+    9 => @graft.quote! { b'\x09' }
+    10 => @graft.quote! { b'\x0a' }
+    11 => @graft.quote! { b'\x0b' }
+    12 => @graft.quote! { b'\x0c' }
+    13 => @graft.quote! { b'\x0d' }
+    14 => @graft.quote! { b'\x0e' }
+    15 => @graft.quote! { b'\x0f' }
+    16 => @graft.quote! { b'\x10' }
+    17 => @graft.quote! { b'\x11' }
+    18 => @graft.quote! { b'\x12' }
+    19 => @graft.quote! { b'\x13' }
+    20 => @graft.quote! { b'\x14' }
+    21 => @graft.quote! { b'\x15' }
+    22 => @graft.quote! { b'\x16' }
+    23 => @graft.quote! { b'\x17' }
+    24 => @graft.quote! { b'\x18' }
+    25 => @graft.quote! { b'\x19' }
+    26 => @graft.quote! { b'\x1a' }
+    _ => @graft.quote! { b'\x00' }
+  }
+}
+
+///|
+#graft.decl_elab("ctrl_table")
+pub fn macro_ctrl_table(
+  _ctx : @elab.DeclCtx,
+  site : @elab.DeclSite,
+) -> @elab.DeclOut raise @elab.ElabFail {
+  guard site is ConstExpr(raw_body~, span~, ..) else {
+    fail_diag("@pty_gen.ctrl_table! must be used in a `const` declaration")
+  }
+  let stx = body_syntax(raw_body.trim().to_owned(), span)
+  guard stx.as_ident() is Some(id) else {
+    fail_diag(
+      "@pty_gen.ctrl_table! requires a lowercase identifier, got `\{raw_body.trim().to_owned()}`",
+      span~,
+      help=("use a lowercase identifier like ctrl_byte_lut", "ctrl_byte_lut"),
+    )
+  }
+  let table_name = id.name
+  let first = table_name.code_unit_at(0).to_int()
+  if !(first >= 'a'.to_int() && first <= 'z'.to_int()) {
+    fail_diag(
+      "@pty_gen.ctrl_table! requires a lowercase identifier, got `\{table_name}`",
+      span~,
+      help=("use a lowercase identifier like ctrl_byte_lut", "ctrl_byte_lut"),
+    )
+  }
+  let table_doc = @elab.Quote::doc(
+    "Compile-time 128-entry ASCII control-byte lookup table (`0` = non-letter, `1..=26` = Ctrl+A..Z).",
+  )
+  let table_id = @elab.Ident::raw(table_name)
+  let entries : Array[@elab.Quote] = []
+  for code in 0..<128 {
+    let val = if code >= 'a'.to_int() && code <= 'z'.to_int() {
+      code - 'a'.to_int() + 1
+    } else if code >= 'A'.to_int() && code <= 'Z'.to_int() {
+      code - 'A'.to_int() + 1
+    } else {
+      0
+    }
+    entries.push(ctrl_byte_lit(val))
+  }
+  let item = @graft.quote! {
+    $table_doc
+    let $table_id : FixedArray[Byte] = [
+      $*(entries, ", ")
+    ]
+  }
+  @elab.DeclOut::items(item, detail="ctrl_table (\{table_name})")
+}

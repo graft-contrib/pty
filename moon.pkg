@@ -1,0 +1,14 @@
+import {
+  "graft-contrib/unix/io",
+  "graft-contrib/unix/process",
+  "moonbitlang/core/deque",
+  "moonbitlang/core/encoding/utf8",
+}
+
+pkgtype(kind: "library")
+
+supported_targets = "native"
+
+options(
+  "native-stub": [ "stub.c" ],
+)

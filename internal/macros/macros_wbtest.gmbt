@@ -1,0 +1,105 @@
+///|
+fn mk_site(raw_body : String) -> @elab.DeclSite {
+  @elab.DeclSite::ConstExpr(
+    macro_alias="pty_gen",
+    name="macro",
+    const_name="",
+    is_pub=true,
+    delim="{",
+    args=[],
+    raw_body~,
+    span=@elab.Span::empty(),
+  )
+}
+
+///|
+fn eval_macro(raw_body : String) using (
+  handler : (@elab.DeclCtx, @elab.DeclSite) -> @elab.DeclOut raise @elab.ElabFail,
+) -> String raise {
+  let out = handler(@elab.DeclCtx::mock(), mk_site(raw_body))
+  match out {
+    Items(items~, ..) => items.render_debug()
+    Replace(q) => q.render_debug()
+  }
+}
+
+///|
+type MacroRejectCase = #(name : String, body : String)
+
+///|
+fn assert_macro_rejects(cases : Array[MacroRejectCase]) using (
+  handler : (@elab.DeclCtx, @elab.DeclSite) -> @elab.DeclOut raise @elab.ElabFail,
+) -> Unit raise {
+  for c in cases {
+    let mut rejected = false
+    try {
+      let _ = handler(@elab.DeclCtx::mock(), mk_site(c.body))
+    } catch {
+      @elab.ElabFail::Failed(_) => rejected = true
+      err => raise err
+    }
+    if !rejected {
+      fail("expected macro rejection for \{c.name}")
+    }
+  }
+}
+
+///|
+test "pty_constants generates typed constants and rejects duplicates and bad literals" {
+  given handler : (@elab.DeclCtx, @elab.DeclSite) -> @elab.DeclOut raise @elab.ElabFail = macro_pty_constants
+  let body =
+    #|TIOCSWINSZ_IOCTL | UInt64 | 0x5414UL | "Set window size ioctl.";
+    #|ERRNO_EIO | Int32 | 5 | "I/O error errno.";
+  let code = eval_macro(body)
+  assert_true(code.contains("const TIOCSWINSZ_IOCTL : UInt64 = 0x5414UL"))
+  assert_true(code.contains("const ERRNO_EIO : Int32 = 5"))
+
+  assert_macro_rejects(
+    [
+      #(name = "dup", body = "A | Int32 | 1 | \"d\"; A | Int32 | 2 | \"d2\";"),
+      #(name = "bad_ty", body = "A | String | 1 | \"d\";"),
+      #(name = "bad_lit", body = "A | Int32 | 0xZZ | \"d\";"),
+    ],
+  )
+}
+
+///|
+test "remote_specs generates TerminalRemoteKind enum and binary_name" {
+  given handler : (@elab.DeclCtx, @elab.DeclSite) -> @elab.DeclOut raise @elab.ElabFail = macro_remote_specs
+  let body =
+    #|Tmux | "tmux" | "tmux multiplexer.";
+    #|Kitty | "kitty" | "kitty terminal.";
+  let code = eval_macro(body)
+  assert_true(code.contains("pub(all) enum TerminalRemoteKind"))
+  assert_true(code.contains("Tmux => \"tmux\""))
+  assert_true(code.contains("Kitty => \"kitty\""))
+
+  assert_macro_rejects(
+    [
+      #(
+        name = "dup_var",
+        body = "Tmux | \"tmux\" | \"a\"; Tmux | \"other\" | \"b\";",
+      ),
+      #(
+        name = "dup_bin",
+        body = "Tmux | \"tmux\" | \"a\"; Alt | \"tmux\" | \"b\";",
+      ),
+    ],
+  )
+}
+
+///|
+test "ctrl_table generates 128-entry ASCII lookup table and rejects bad identifier" {
+  given handler : (@elab.DeclCtx, @elab.DeclSite) -> @elab.DeclOut raise @elab.ElabFail = macro_ctrl_table
+  let code = eval_macro("ctrl_byte_lut")
+  assert_true(code.contains("let ctrl_byte_lut : FixedArray[Byte]"))
+  assert_true(code.contains("b'\\x03'"))
+  assert_true(code.contains("b'\\x1a'"))
+
+  assert_macro_rejects(
+    [
+      #(name = "bad_chars", body = "123-bad"),
+      #(name = "uppercase", body = "UPPER_BAD"),
+    ],
+  )
+}

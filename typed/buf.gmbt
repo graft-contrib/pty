@@ -1,0 +1,312 @@
+///|
+/// Compile-time bounded PTY I/O buffer (`PtyBuf[N]`) parameterized by
+/// `const N : Int`, validated via `CheckedCap[N]` with `CompileError` for
+/// `N <= 0` or `N > 65536` and mapped bijectively onto `CapHex4[H3, H2, H1, H0]`.
+
+///|
+#doc(hidden)
+#valtype
+#warnings("-struct_never_constructed")
+pub struct H0 {}
+
+///|
+#doc(hidden)
+#valtype
+#warnings("-struct_never_constructed")
+pub struct H1 {}
+
+///|
+#doc(hidden)
+#valtype
+#warnings("-struct_never_constructed")
+pub struct H2 {}
+
+///|
+#doc(hidden)
+#valtype
+#warnings("-struct_never_constructed")
+pub struct H3 {}
+
+///|
+#doc(hidden)
+#valtype
+#warnings("-struct_never_constructed")
+pub struct H4 {}
+
+///|
+#doc(hidden)
+#valtype
+#warnings("-struct_never_constructed")
+pub struct H5 {}
+
+///|
+#doc(hidden)
+#valtype
+#warnings("-struct_never_constructed")
+pub struct H6 {}
+
+///|
+#doc(hidden)
+#valtype
+#warnings("-struct_never_constructed")
+pub struct H7 {}
+
+///|
+#doc(hidden)
+#valtype
+#warnings("-struct_never_constructed")
+pub struct H8 {}
+
+///|
+#doc(hidden)
+#valtype
+#warnings("-struct_never_constructed")
+pub struct H9 {}
+
+///|
+#doc(hidden)
+#valtype
+#warnings("-struct_never_constructed")
+pub struct HA {}
+
+///|
+#doc(hidden)
+#valtype
+#warnings("-struct_never_constructed")
+pub struct HB {}
+
+///|
+#doc(hidden)
+#valtype
+#warnings("-struct_never_constructed")
+pub struct HC {}
+
+///|
+#doc(hidden)
+#valtype
+#warnings("-struct_never_constructed")
+pub struct HD {}
+
+///|
+#doc(hidden)
+#valtype
+#warnings("-struct_never_constructed")
+pub struct HE {}
+
+///|
+#doc(hidden)
+#valtype
+#warnings("-struct_never_constructed")
+pub struct HF {}
+
+///|
+#doc(hidden)
+pub type HexDigit[const D : Int] = match D {
+  0 => H0
+  1 => H1
+  2 => H2
+  3 => H3
+  4 => H4
+  5 => H5
+  6 => H6
+  7 => H7
+  8 => H8
+  9 => H9
+  10 => HA
+  11 => HB
+  12 => HC
+  13 => HD
+  14 => HE
+  _ => HF
+}
+
+///|
+/// 4-nibble phantom capacity tag encoding `N - 1` (`0x0000..=0xFFFF`) so
+/// distinct capacities `1 <= N <= 65536` yield incompatible `PtyBuf[N]` types.
+#doc(hidden)
+#warnings("-struct_never_constructed")
+pub struct CapHex4[H3, H2, H1, H0] {
+  h3 : H3
+  h2 : H2
+  h1 : H1
+  h0 : H0
+}
+
+///|
+/// Compile-time Match Type checking that `1 <= N <= 65536`, failing compilation
+/// with `CompileError` otherwise and mapping valid `N` to `CapHex4[...]`.
+pub type CheckedCap[const N : Int] = match N < 1 {
+  true => CompileError["pty/typed: PtyBuf capacity N must be in 1..=65536, got ", N]
+  false => match N > 65536 {
+    true => CompileError["pty/typed: PtyBuf capacity N must be in 1..=65536, got ", N]
+    false => CapHex4[HexDigit[(N - 1) / 4096], HexDigit[((N - 1) / 256) % 16], HexDigit[((N - 1) / 16) % 16], HexDigit[(N - 1) % 16]]
+  }
+}
+
+///|
+/// Opaque backing storage for a compile-time-bounded PTY byte buffer `PtyBuf[N]`,
+/// phantom-indexed by `Tag = CheckedCap[N]`.
+#warnings("-unused_type_variable")
+struct PtyBufData[Tag] {
+  data : FixedArray[Byte]
+  mut len : Int32
+  cap : Int32
+}
+
+///|
+/// Compile-time capacity-checked PTY I/O buffer of fixed capacity `1 <= N <= 65536`.
+/// Distinct capacities produce incompatible opaque `PtyBufData[CapHex4[...]]` types.
+pub type PtyBuf[const N : Int] = PtyBufData[CheckedCap[N]]
+
+///|
+#doc(hidden)
+pub fn[Tag] pty_buf_alloc(cap : Int32) -> PtyBufData[Tag] {
+  { data: FixedArray::make(cap, b'\x00'), len: 0, cap, }
+}
+
+///|
+/// Allocates an empty `PtyBuf[N]` with compile-time validated capacity `N`.
+#graft.monomorph
+pub fn[const N : Int] pty_buf() -> PtyBuf[N] {
+  let out : PtyBuf[N] = pty_buf_alloc(@tuple.const_int[N]())
+  out
+}
+
+///|
+/// Returns the compile-time capacity `N` of `PtyBuf[N]`, lowering directly to
+/// an `Int32` literal.
+#graft.monomorph
+pub fn[const N : Int] pty_buf_cap(_buf : PtyBuf[N]) -> Int32 {
+  @tuple.const_int[N]()
+}
+
+///|
+/// Returns the fixed capacity in bytes of `self`.
+pub fn[Tag] PtyBufData::capacity(self : PtyBufData[Tag]) -> Int32 {
+  self.cap
+}
+
+///|
+/// Returns the number of initialized bytes currently held in `self`.
+pub fn[Tag] PtyBufData::length(self : PtyBufData[Tag]) -> Int32 {
+  self.len
+}
+
+///|
+/// Returns the remaining writable capacity in bytes.
+pub fn[Tag] PtyBufData::remaining(self : PtyBufData[Tag]) -> Int32 {
+  self.cap - self.len
+}
+
+///|
+/// Resets the buffer length to `0` without reallocating.
+pub fn[Tag] PtyBufData::clear(self : PtyBufData[Tag]) -> Unit {
+  self.len = 0
+}
+
+///|
+/// Appends `src` into `self`, raising `@io.OutOfBounds` if `src` exceeds
+/// remaining capacity.
+pub fn[Tag] PtyBufData::push_bytes(
+  self : PtyBufData[Tag],
+  src : BytesView,
+) -> Unit raise @io.IoError {
+  let n = src.length()
+  if n > self.cap - self.len {
+    raise @io.OutOfBounds(offset=self.len, len=n, capacity=self.cap)
+  }
+  for i in 0..<n {
+    self.data[self.len + i] = src[i]
+  }
+  self.len += n
+}
+
+///|
+/// Returns an immutable `Bytes` copy of `[0..len)`.
+pub fn[Tag] PtyBufData::to_bytes(self : PtyBufData[Tag]) -> Bytes {
+  if self.len == 0 {
+    b""
+  } else {
+    Bytes::from_array(self.data[:self.len])
+  }
+}
+
+///|
+#doc(hidden)
+pub fn[Role, State, Tag] pty_buf_read_raw(
+  p : TypedPty[Role, State],
+  buf : PtyBufData[Tag],
+) -> Int32 raise @io.IoError {
+  let rem = buf.remaining()
+  if rem <= 0 {
+    raise @io.OutOfBounds(offset=buf.len, len=1, capacity=buf.cap)
+  }
+  let chunk = p.read_raw_checked(rem)
+  buf.push_bytes(chunk[:])
+  chunk.length()
+}
+
+///|
+#doc(hidden)
+pub fn[Role, State, Tag] pty_buf_write_raw(
+  p : TypedPty[Role, State],
+  buf : PtyBufData[Tag],
+) -> Unit raise @io.IoError {
+  if buf.len == 0 {
+    return
+  }
+  let payload = buf.to_bytes()
+  p.write_all_raw_checked(payload[:])
+}
+
+///|
+/// Reads from an `Open` PTY handle into the remaining capacity of `buf : PtyBuf[N]`.
+/// Fails compilation on `Closed` handles.
+#graft.monomorph
+pub fn[Role, State, Tag] TypedPty::read_buf(
+  self : TypedPty[Role, State],
+  buf : PtyBufData[Tag],
+) -> ReadGate[Role, State, Int32] raise @io.IoError {
+  pty_buf_read(self, buf)
+}
+
+///|
+/// Writes all buffered bytes in `buf : PtyBuf[N]` to an `Open` PTY handle.
+/// Fails compilation on `Closed` handles.
+#graft.monomorph
+pub fn[Role, State, Tag] TypedPty::write_buf(
+  self : TypedPty[Role, State],
+  buf : PtyBufData[Tag],
+) -> WriteGate[Role, State, Unit] raise @io.IoError {
+  pty_buf_write(self, buf)
+}
+
+///|
+/// Reads from an `Open` PTY handle into the remaining capacity of `buf : PtyBuf[N]`
+/// with full type inference for `Role`, `State`, and capacity.
+/// Fails compilation on `Closed` handles.
+#graft.monomorph
+pub fn[Role, State, Tag] pty_buf_read(
+  p : TypedPty[Role, State],
+  buf : PtyBufData[Tag],
+) -> ReadGate[Role, State, Int32] raise @io.IoError {
+  #inline match CanRead[Role, State] {
+    true => pty_buf_read_raw(p, buf)
+    false => @graft.compile_error!("pty/typed::pty_buf_read: handle is Closed")
+  }
+}
+
+///|
+/// Writes all buffered bytes in `buf : PtyBuf[N]` to an `Open` PTY handle
+/// with full type inference for `Role`, `State`, and capacity.
+/// Fails compilation on `Closed` handles.
+#graft.monomorph
+pub fn[Role, State, Tag] pty_buf_write(
+  p : TypedPty[Role, State],
+  buf : PtyBufData[Tag],
+) -> WriteGate[Role, State, Unit] raise @io.IoError {
+  #inline match CanWrite[Role, State] {
+    true => pty_buf_write_raw(p, buf)
+    false => @graft.compile_error!("pty/typed::pty_buf_write: handle is Closed")
+  }
+}

@@ -1,0 +1,220 @@
+///|
+type ExitPollBudget = #(polls : Int32, step_ms : Int32)
+
+///|
+fn wait_for_pty_exit(pty : @pty.Pty) using (
+  budget : ExitPollBudget,
+) -> Int32? raise @io.IoError {
+  for _ in 0..<budget.polls {
+    if pty.try_wait() is Some(code) {
+      return Some(code)
+    }
+    let _ = @io.poll_fds([], budget.step_ms)
+  }
+  None
+}
+
+///|
+test "strip_ansi removes CSI, OSC, and short escape sequences" {
+  let esc = '\u001b'.to_string()
+  let bel = '\u0007'.to_string()
+  let raw = "\{esc}]0;my-title\{bel}\{esc}[32mhello\{esc}[0m \{esc}[1;34mworld\{esc}[0m!"
+  assert_eq(@pty.strip_ansi(raw), "hello world!")
+}
+
+///|
+test "TerminalBuffer handles CR overwrite, backspace, OSC title, and ring cap" {
+  let esc = '\u001b'.to_string()
+  let bel = '\u0007'.to_string()
+  let bs = '\b'.to_string()
+  let buf = @pty.TerminalBuffer::new(max_lines=3)
+  let (l1, t1) = buf.feed_text("\{esc}]0;graft-term\{bel}load 10%\rload 100%\n")
+  assert_eq(t1, Some("graft-term"))
+  assert_eq(buf.title(), "graft-term")
+  assert_eq(l1, ["load 100%"])
+
+  let (l2, t2) = buf.feed_text("abx\{bs}c\nline2\nline3\nline4\n")
+  assert_eq(t2, None)
+  assert_eq(l2, ["abc", "line2", "line3", "line4"])
+  assert_eq(buf.lines(), ["line2", "line3", "line4"])
+}
+
+///|
+test "ctrl_byte and terminal remote argv builders" {
+  assert_eq(@pty.ctrl_byte('c'), Some(b'\x03'))
+  assert_eq(@pty.ctrl_byte('D'), Some(b'\x04'))
+  assert_eq(@pty.ctrl_byte('1'), None)
+  let remote_cases : Array[#(kind : @pty.TerminalRemoteKind, bin : String)] = [
+    #(kind = .Tmux, bin = "tmux"),
+    #(kind = .Zellij, bin = "zellij"),
+    #(kind = .Kitty, bin = "kitty"),
+    #(kind = .WezTerm, bin = "wezterm"),
+  ]
+  for c in remote_cases {
+    assert_eq(c.kind.binary_name(), c.bin)
+  }
+
+  assert_eq(
+    @pty.build_send_text_argv(.Tmux, "ls", target="%1"),
+    ["tmux", "send-keys", "-t", "%1", "-l", "ls"],
+  )
+  assert_eq(
+    @pty.build_new_tab_argv(.Zellij, cwd="/tmp"),
+    ["zellij", "action", "new-tab", "--cwd", "/tmp"],
+  )
+  assert_eq(
+    @pty.build_split_pane_argv(.Kitty, vertical=true),
+    ["kitty", "@", "launch", "--location", "hsplit"],
+  )
+  assert_eq(
+    @pty.build_split_pane_argv(.WezTerm, vertical=false, argv=["htop"]),
+    ["wezterm", "cli", "split-pane", "--right", "--", "htop"],
+  )
+}
+
+///|
+test "PtySession captures OSC title, clean lines, interactive echo, and exit code" {
+  let sess = @pty.PtySession::spawn(
+    [
+      "/bin/sh",
+      "-c",
+      "printf '\\033]0;graft-pty\\007\\033[32mREADY\\033[0m\\n'; IFS= read -r x; printf 'GOT:%s\\n' \"$x\"",
+    ],
+    cols=80,
+    rows=24,
+  )
+  defer sess.close()
+  let mut saw_title = false
+  let mut saw_ready = false
+  let mut saw_echo = false
+  let mut sent = false
+  let mut exited : Int32? = None
+
+  for _ in 0..<60 {
+    let events = sess.poll_events(timeout_ms=50)
+    for ev in events {
+      match ev {
+        @pty.TitleChanged(t) if t == "graft-pty" => saw_title = true
+        @pty.Line(l) =>
+          if l == "READY" {
+            saw_ready = true
+            if !sent {
+              sess.send_line("hello-session")
+              sent = true
+            }
+          } else if l == "GOT:hello-session" {
+            saw_echo = true
+          }
+        @pty.Exited(code) => exited = Some(code)
+        _ => ()
+      }
+    }
+    if exited is Some(_) {
+      break
+    }
+  }
+  assert_true(saw_title)
+  assert_true(saw_ready)
+  if !saw_echo {
+    fail(
+      "missing echo; lines=\{Repr(sess.lines())}, cur=\{Repr(sess.current_line())}, title=\{Repr(sess.title())}",
+    )
+  }
+  assert_eq(exited, Some(0))
+  assert_true(sess.is_exited())
+}
+
+///|
+test "Pty spawns interactive shell with size, echoes input, and exits" {
+  let pty = @pty.Pty::spawn(
+    [
+      "/bin/sh",
+      "-c",
+      "stty size; IFS= read -r line; printf 'ECHO:%s\\n' \"$line\"",
+    ],
+    cols=100,
+    rows=32,
+  )
+  defer pty.close()
+  assert_true(pty.fd().inner() >= 0)
+  assert_true(pty.pid() > 0)
+
+  let collected = Buffer()
+  let entries = [@io.PollEntry::new(pty.fd(), @io.POLL_IN)]
+  let read_until = (needle : String) => {
+    for _ in 0..<60 {
+      if @utf8.decode_lossy(collected.to_bytes()).contains(needle) {
+        return true
+      }
+      let chunk = pty.read_nonblocking() catch {
+        @io.WouldBlock => {
+          let _ = @io.poll_fds(entries, 100)
+          b""
+        }
+        @io.Closed => return false
+        err => raise err
+      }
+      if !chunk.is_empty() {
+        collected.write_bytesview(chunk)
+      }
+    }
+    @utf8.decode_lossy(collected.to_bytes()).contains(needle)
+  }
+
+  assert_true(read_until("32 100"))
+  pty.write_all(b"hello-pty\n")
+  assert_true(read_until("ECHO:hello-pty"))
+
+  given budget : ExitPollBudget = #(polls = 200, step_ms = 10)
+  let exit_code = wait_for_pty_exit(pty)
+  assert_eq(exit_code, Some(0))
+  pty.close()
+  pty.close()
+  assert_eq(pty.fd().inner(), -1)
+}
+
+///|
+test "Pty winsize, termios roundtrip, resize, signal, and invalid spawn paths" {
+  let pty = @pty.Pty::spawn(["/bin/sh", "-c", "sleep 30"], cols=80, rows=24)
+  defer pty.close()
+
+  let initial = pty.winsize()
+  assert_eq(initial.cols, 80)
+  assert_eq(initial.rows, 24)
+
+  pty.resize_winsize(@pty.WinSize::new(120, 40, xpixel=960, ypixel=640))
+  let resized = pty.winsize()
+  assert_eq(resized, @pty.WinSize::new(120, 40, xpixel=960, ypixel=640))
+
+  let raw_cfg = @pty.TermiosConfig::raw()
+  pty.set_termios(raw_cfg)
+  assert_eq(pty.termios(), raw_cfg)
+
+  let cooked_cfg = @pty.TermiosConfig::cooked()
+  pty.set_termios(cooked_cfg)
+  assert_eq(pty.termios(), cooked_cfg)
+
+  assert_eq(pty.try_wait(), None)
+  pty.signal(@process.SIG_TERM)
+  given budget : ExitPollBudget = #(polls = 200, step_ms = 10)
+  assert_true(wait_for_pty_exit(pty) is Some(_))
+  pty.close()
+  pty.close()
+
+  let enoent_ok = try {
+    let _ = @pty.Pty::spawn(["/nonexistent/mbt-no-such-pty-bin"])
+    false
+  } catch {
+    @io.SysError(..) => true
+    err => fail("expected SysError for ENOENT, got \{Repr(err)}")
+  }
+  assert_true(enoent_ok)
+  let bad_cols_ok = try {
+    let _ = @pty.Pty::spawn(["/bin/sh", "-c", "true"], cols=0, rows=24)
+    false
+  } catch {
+    @io.InvalidArgument(..) => true
+    err => fail("expected InvalidArgument for cols=0, got \{Repr(err)}")
+  }
+  assert_true(bad_cols_ok)
+}

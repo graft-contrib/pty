@@ -1,0 +1,126 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/pty"
+
+import {
+  "graft-contrib/unix/io",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn build_new_tab_argv(TerminalRemoteKind, argv? : Array[String], cwd? : String) -> Array[String]
+
+pub fn build_send_text_argv(TerminalRemoteKind, String, target? : String) -> Array[String]
+
+pub fn build_split_pane_argv(TerminalRemoteKind, vertical? : Bool, argv? : Array[String]) -> Array[String]
+
+pub fn ctrl_byte(Char) -> Byte?
+
+pub fn run_remote_command(Array[String]) -> (Int32, String) raise @io.IoError
+
+pub fn strip_ansi(String) -> String
+
+// Errors
+
+// Types and methods
+type Pty
+pub fn Pty::close(Self) -> Unit
+pub fn Pty::fd(Self) -> @io.RawFd
+pub fn Pty::pid(Self) -> Int32
+pub fn Pty::read_nonblocking(Self, max_bytes? : Int32) -> Bytes raise @io.IoError
+pub fn Pty::resize(Self, Int32, Int32) -> Unit raise @io.IoError
+pub fn Pty::resize_winsize(Self, WinSize) -> Unit raise @io.IoError
+pub fn Pty::set_termios(Self, TermiosConfig) -> Unit raise @io.IoError
+pub fn Pty::signal(Self, Int32) -> Unit raise @io.IoError
+pub fn Pty::spawn(Array[String], cols? : Int32, rows? : Int32, cwd? : String) -> Self raise @io.IoError
+pub fn Pty::termios(Self) -> TermiosConfig raise @io.IoError
+pub fn Pty::try_wait(Self) -> Int32? raise @io.IoError
+pub fn Pty::winsize(Self) -> WinSize raise @io.IoError
+pub fn Pty::write_all(Self, BytesView) -> Unit raise @io.IoError
+pub fn Pty::write_some(Self, BytesView) -> Int32 raise @io.IoError
+
+#derive(Eq, @debug.Debug)
+pub(all) struct PtyConfig {
+  cols : Int32
+  rows : Int32
+  max_lines : Int32
+  poll_timeout_ms : Int32
+}
+pub fn PtyConfig::default() -> Self
+pub fn PtyConfig::equal(Self, Self) -> Bool
+
+#derive(Eq, @debug.Debug)
+pub(all) enum PtyEvent {
+  Output(Bytes)
+  Line(String)
+  TitleChanged(String)
+  Exited(Int32)
+}
+pub fn PtyEvent::equal(Self, Self) -> Bool
+
+pub struct PtySession {
+  pty : Pty
+  buffer : TerminalBuffer
+  // private fields
+}
+pub fn PtySession::close(Self) -> Unit
+pub fn PtySession::current_line(Self) -> String
+pub fn PtySession::exit_code(Self) -> Int32?
+pub fn PtySession::fd(Self) -> @io.RawFd
+pub fn PtySession::is_exited(Self) -> Bool
+pub fn PtySession::lines(Self) -> Array[String]
+pub fn PtySession::pid(Self) -> Int32
+pub fn PtySession::poll_events(Self, timeout_ms? : Int32) -> Array[PtyEvent] raise @io.IoError
+pub fn PtySession::resize(Self, Int32, Int32) -> Unit raise @io.IoError
+pub fn PtySession::send_bytes(Self, BytesView) -> Unit raise @io.IoError
+pub fn PtySession::send_ctrl(Self, Char) -> Bool raise @io.IoError
+pub fn PtySession::send_line(Self, String) -> Unit raise @io.IoError
+pub fn PtySession::send_text(Self, String) -> Unit raise @io.IoError
+pub fn PtySession::signal(Self, Int32) -> Unit raise @io.IoError
+pub fn PtySession::spawn(Array[String], cols? : Int32, rows? : Int32, cwd? : String, max_lines? : Int32) -> Self raise @io.IoError
+pub fn PtySession::title(Self) -> String
+
+type TerminalBuffer
+pub fn TerminalBuffer::clear(Self) -> Unit
+pub fn TerminalBuffer::current_line(Self) -> String
+pub fn TerminalBuffer::feed_text(Self, String) -> (Array[String], String?)
+pub fn TerminalBuffer::lines(Self) -> Array[String]
+pub fn TerminalBuffer::new(max_lines? : Int32) -> Self
+pub fn TerminalBuffer::title(Self) -> String
+
+#derive(Eq, @debug.Debug)
+pub(all) enum TerminalRemoteKind {
+  Tmux
+  Zellij
+  Kitty
+  WezTerm
+}
+pub fn TerminalRemoteKind::binary_name(Self) -> String
+pub fn TerminalRemoteKind::equal(Self, Self) -> Bool
+
+#derive(Eq, @debug.Debug)
+pub(all) struct TermiosConfig {
+  echo : Bool
+  canonical : Bool
+  isig : Bool
+  ixon : Bool
+  icrnl : Bool
+  opost : Bool
+}
+pub fn TermiosConfig::cooked() -> Self
+pub fn TermiosConfig::equal(Self, Self) -> Bool
+pub fn TermiosConfig::raw() -> Self
+
+#derive(Eq, @debug.Debug)
+pub(all) struct WinSize {
+  cols : Int32
+  rows : Int32
+  xpixel : Int32
+  ypixel : Int32
+}
+pub fn WinSize::equal(Self, Self) -> Bool
+pub fn WinSize::new(Int32, Int32, xpixel? : Int32, ypixel? : Int32) -> Self
+pub fn WinSize::validate(Self) -> Unit raise @io.IoError
+
+// Type aliases
+
+// Traits

@@ -1,0 +1,278 @@
+///|
+#derive(Eq, Debug)
+pub(all) struct CustomTerminalProfile {
+  cols : Int32
+  rows : Int32
+  echo : Bool
+  term_name : String
+}
+
+///|
+pub extend CustomTerminalProfile with Eq::{equal}
+
+///|
+test "phantom MasterFd/SlaveFd/Open/Closed capabilities and resize/termios gates" {
+  let master = @typed.TypedPty::spawn_master(
+    ["/bin/sh", "-c", "sleep 30"],
+    cols=80,
+    rows=24,
+  )
+  assert_true(master.can_read())
+  assert_true(master.can_write())
+  assert_true(master.can_resize())
+  assert_true(master.is_open())
+  assert_true(master.pid() > 0)
+
+  let initial_ws = master.winsize()
+  assert_eq(initial_ws.cols, 80)
+  assert_eq(initial_ws.rows, 24)
+
+  master.resize(110, 35)
+  assert_eq(master.winsize(), @pty.WinSize::new(110, 35))
+
+  let patched_ws = @typed.apply_winsize_patch(
+    master,
+    master.winsize(),
+    #(cols = Some(132), rows = None, xpixel = Some(1056), ypixel = Some(560)),
+  )
+  assert_eq(patched_ws, @pty.WinSize::new(132, 35, xpixel=1056, ypixel=560))
+  assert_eq(master.winsize(), patched_ws)
+
+  let base_termios = @pty.TermiosConfig::cooked()
+  let patched_termios = @typed.apply_termios_patch(
+    master,
+    base_termios,
+    #(
+      echo = Some(false),
+      canonical = None,
+      isig = None,
+      ixon = Some(false),
+      icrnl = None,
+      opost = None,
+    ),
+  )
+  assert_eq(patched_termios, { ..base_termios, echo: false, ixon: false, })
+  assert_eq(master.termios(), patched_termios)
+
+  given ambient_ws : @pty.WinSize = @pty.WinSize::new(90, 28)
+  given ambient_termios : @pty.TermiosConfig = @pty.TermiosConfig::raw()
+  let _ = @typed.apply_ambient_winsize(master)
+  let _ = @typed.apply_ambient_termios(master)
+  assert_eq(master.winsize(), @pty.WinSize::new(90, 28))
+  assert_eq(master.termios(), @pty.TermiosConfig::raw())
+
+  assert_eq(master.try_wait(), None)
+  master.signal(@process.SIG_TERM)
+  let closed_master : @typed.TypedPty[@typed.MasterFd, @typed.Closed] = master.into_closed()
+  assert_false(closed_master.is_open())
+  assert_false(closed_master.can_read())
+  assert_false(closed_master.can_write())
+  assert_false(closed_master.can_resize())
+}
+
+///|
+test "SlaveFd capability allows read/write over pipe fd and statically disables resize" {
+  let (rfd, wfd) = @io.pipe(nonblocking=false)
+  let slave_r : @typed.TypedPty[@typed.SlaveFd, @typed.Open] = @typed.TypedPty::from_slave_fd(
+    rfd,
+  )
+  let slave_w : @typed.TypedPty[@typed.SlaveFd, @typed.Open] = @typed.TypedPty::from_slave_fd(
+    wfd,
+  )
+  assert_true(@typed.can_read(slave_r))
+  assert_true(@typed.can_write(slave_w))
+  assert_false(@typed.can_resize(slave_r))
+  assert_false(@typed.can_resize(slave_w))
+
+  let tx : @typed.PtyBuf[32] = @typed.pty_buf[32]()
+  let rx = @typed.pty_buf[16]()
+  let max_buf = @typed.pty_buf[65536]()
+  assert_eq(tx.capacity(), 32)
+  assert_eq(@typed.pty_buf_cap[32](tx), 32)
+  assert_eq(@typed.pty_buf_cap[16](rx), 16)
+  assert_eq(@typed.pty_buf_cap[65536](max_buf), 65536)
+  assert_eq(max_buf.remaining(), 65536)
+  tx.push_bytes(b"slave-io" [:])
+  assert_eq(tx.length(), 8)
+  assert_eq(tx.remaining(), 24)
+
+  slave_w.write_buf(tx)
+  let closed_w = slave_w.into_closed()
+  assert_false(closed_w.is_open())
+  assert_false(closed_w.can_write())
+
+  assert_true(slave_r.poll_in(50))
+  let n = slave_r.read_buf(rx)
+  assert_eq(n, 8)
+  assert_eq(rx.to_bytes(), b"slave-io")
+
+  // Overflow beyond compile-time capacity raises OutOfBounds
+  let oob = try {
+    rx.push_bytes(b"123456789" [:])
+    false
+  } catch {
+    @io.OutOfBounds(..) => true
+    _ => false
+  }
+  assert_true(oob)
+
+  rx.clear()
+  assert_eq(rx.length(), 0)
+  let closed_r = slave_r.into_closed()
+  assert_false(closed_r.is_open())
+  assert_false(@typed.can_read(closed_r))
+}
+
+///|
+test "FromStruct + All[R, TermField] + Patch[T] inspect, validate, and patch terminal configs" {
+  let fields = @typed.term_config_fields[@pty.WinSize]()
+  assert_eq(fields, ["cols", "rows", "xpixel", "ypixel"])
+
+  let ws = @pty.WinSize::new(100, 30)
+  @typed.validate_term_config(ws)
+  let entries = @typed.inspect_term_config(ws)
+  assert_eq(entries.length(), 4)
+  assert_eq(entries[0].key, "cols")
+  assert_eq(entries[0].value, "100")
+  assert_eq(entries[1].key, "rows")
+  assert_eq(entries[1].value, "30")
+
+  let bad_ws = @pty.WinSize::new(-1, 24)
+  let invalid = try {
+    @typed.validate_term_config(bad_ws)
+    false
+  } catch {
+    @io.InvalidArgument(..) => true
+    _ => false
+  }
+  assert_true(invalid)
+
+  let profile : CustomTerminalProfile = {
+    cols: 80,
+    rows: 24,
+    echo: true,
+    term_name: "xterm-256color",
+  }
+  let patched = @typed.patch_term_config(
+    profile,
+    #(
+      cols = Some(160),
+      rows = None,
+      echo = Some(false),
+      term_name = Some("foot"),
+    ),
+  )
+  assert_eq(patched, { cols: 160, rows: 24, echo: false, term_name: "foot", })
+  let p_entries = @typed.inspect_term_config(patched)
+  assert_eq(p_entries[2].key, "echo")
+  assert_eq(p_entries[2].value, "off")
+  assert_eq(p_entries[3].key, "term_name")
+  assert_eq(p_entries[3].value, "foot")
+}
+
+///|
+test "ambient using/given SessionBudget drives configured spawn, read, poll, and drain" {
+  given budget : @typed.SessionBudget = {
+    cols: 96,
+    rows: 28,
+    max_lines: 128,
+    poll_timeout_ms: 50,
+    read_chunk: 512,
+    max_polls: 60,
+  }
+
+  let sess = @typed.spawn_session_configured(
+    [
+      "/bin/sh",
+      "-c",
+      "printf '\\033]0;typed-pty\\007'; stty size; printf 'DONE\\n'",
+    ],
+  )
+  defer sess.close()
+
+  let #(matched~, lines~, title~, exit_code~) = @typed.drain_until_line(
+    sess,
+    "DONE",
+  )
+  assert_true(matched)
+  assert_eq(title, "typed-pty")
+  assert_true(lines.contains("28 96"))
+  assert_true(lines.contains("DONE"))
+  ignore(exit_code)
+
+  // Explicit `using` override with custom dimensions and PtyBuf roundtrip
+  let p = @typed.spawn_configured(
+    ["/bin/sh", "-c", "IFS= read -r s; printf 'RX:%s\\n' \"$s\""],
+    using budget = { ..@typed.SessionBudget::default(), cols: 120, rows: 40, },
+  )
+  defer {
+    let _ = p.into_closed()
+  }
+  assert_eq(@typed.pty_winsize(p), @pty.WinSize::new(120, 40))
+
+  let tx : @typed.PtyBuf[64] = @typed.pty_buf[64]()
+  tx.push_bytes(b"graft-pty\n" [:])
+  @typed.pty_buf_write(p, tx)
+
+  let mut saw_rx = false
+  let out = StringBuilder()
+  for _ in 0..<40 {
+    let chunk = @typed.read_configured(p) catch {
+      @io.WouldBlock => {
+        let _ = @typed.pty_poll_in(p, 50)
+        b""
+      }
+      @io.Closed => break
+      err => raise err
+    }
+    if !chunk.is_empty() {
+      out.write_string(@utf8.decode_lossy(chunk[:]))
+      if out.to_string().contains("RX:graft-pty") {
+        saw_rx = true
+        break
+      }
+    }
+  }
+  assert_true(saw_rx)
+}
+
+///|
+test "from_master and from_slave_fd reject closed or invalid descriptors" {
+  let raw_master = @pty.Pty::spawn(["/bin/sh", "-c", "true"], cols=80, rows=24)
+  raw_master.close()
+  let master_rejected = try {
+    let _ = @typed.TypedPty::from_master(raw_master)
+    false
+  } catch {
+    @io.Closed => true
+    _ => false
+  }
+  assert_true(master_rejected)
+
+  let slave_rejected = try {
+    let _ = @typed.TypedPty::from_slave_fd(@io.OwnedFd::from_raw(-1))
+    false
+  } catch {
+    @io.InvalidArgument(..) => true
+    _ => false
+  }
+  assert_true(slave_rejected)
+}
+
+///|
+test "nonblocking SlaveFd write handles partial/WouldBlock via POLL_OUT" {
+  let (rfd, wfd) = @io.pipe(nonblocking=true)
+  let slave_r = @typed.TypedPty::from_slave_fd(rfd)
+  let slave_w = @typed.TypedPty::from_slave_fd(wfd)
+  defer {
+    let _ = slave_r.into_closed()
+  }
+  defer {
+    let _ = slave_w.into_closed()
+  }
+  let payload = Bytes::make(128, b'z')
+  slave_w.write_all(payload[:])
+  assert_true(slave_r.poll_in(50))
+  let got = slave_r.read(max_bytes=128)
+  assert_eq(got, payload)
+}

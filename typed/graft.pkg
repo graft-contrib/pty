@@ -1,0 +1,6 @@
+// Graft-only public API: Match Types, const-generic PtyBuf[N], FromStruct/All/Patch, #graft.monomorph, and using/given.
+mbt_compat = "off"
+
+uses {
+  "graft-lang/std/tuple",
+}

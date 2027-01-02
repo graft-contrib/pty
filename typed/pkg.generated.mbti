@@ -1,0 +1,75 @@
+// Generated file, DON'T EDIT IT
+package "graft-contrib/pty/typed"
+
+import {
+  "graft-contrib/pty",
+  "graft-contrib/unix/io",
+  "moonbitlang/core/debug",
+}
+
+// Values
+pub fn drain_until_line(@pty.PtySession, String, SessionBudget) -> (Bool, Array[String], String, Int32?) raise @io.IoError
+
+pub fn poll_session_configured(@pty.PtySession, SessionBudget) -> Array[@pty.PtyEvent] raise @io.IoError
+
+pub fn spawn_configured(Array[String], cwd? : String, SessionBudget) -> TypedPty[MasterFd, Open] raise @io.IoError
+
+pub fn spawn_session_configured(Array[String], cwd? : String, SessionBudget) -> @pty.PtySession raise @io.IoError
+
+// Errors
+
+// Types and methods
+pub struct Closed {
+}
+pub fn Closed::marker() -> Self
+
+pub struct MasterFd {
+}
+pub fn MasterFd::marker() -> Self
+
+pub struct Open {
+}
+pub fn Open::marker() -> Self
+
+type PtyBufData[Tag]
+pub fn[Tag] PtyBufData::capacity(Self[Tag]) -> Int32
+pub fn[Tag] PtyBufData::clear(Self[Tag]) -> Unit
+pub fn[Tag] PtyBufData::length(Self[Tag]) -> Int32
+pub fn[Tag] PtyBufData::push_bytes(Self[Tag], BytesView) -> Unit raise @io.IoError
+pub fn[Tag] PtyBufData::remaining(Self[Tag]) -> Int32
+pub fn[Tag] PtyBufData::to_bytes(Self[Tag]) -> Bytes
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SessionBudget {
+  cols : Int32
+  rows : Int32
+  max_lines : Int32
+  poll_timeout_ms : Int32
+  read_chunk : Int32
+  max_polls : Int32
+}
+pub fn SessionBudget::default() -> Self
+pub fn SessionBudget::equal(Self, Self) -> Bool
+
+pub struct SlaveFd {
+}
+pub fn SlaveFd::marker() -> Self
+
+type TypedPty[Role, State]
+pub fn TypedPty::from_master(@pty.Pty) -> Self[MasterFd, Open] raise @io.IoError
+pub fn TypedPty::from_slave_fd(@io.OwnedFd) -> Self[SlaveFd, Open] raise @io.IoError
+pub fn[Role] TypedPty::into_closed(Self[Role, Open]) -> Self[Role, Closed]
+pub fn[Role, State] TypedPty::is_open(Self[Role, State]) -> Bool
+pub fn[State] TypedPty::pid(Self[MasterFd, State]) -> Int32
+pub fn TypedPty::spawn_master(Array[String], cols? : Int32, rows? : Int32, cwd? : String) -> Self[MasterFd, Open] raise @io.IoError
+
+// Type aliases
+
+// Traits
+pub(open) trait TermField {
+  fn format_term_field(Self) -> String
+  fn validate_term_field(Self, String) -> Unit raise @io.IoError
+}
+pub impl TermField for Bool
+pub impl TermField for Int32
+pub impl TermField for String

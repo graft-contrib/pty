@@ -1,0 +1,6 @@
+mbt_compat = "strict"
+
+uses {
+  "./internal/macros" @pty_gen,
+  "graft-lang/x/fmt/plugin" @fmt,
+}

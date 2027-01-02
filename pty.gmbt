@@ -1,0 +1,584 @@
+///|
+const PtyIoctlAndErrno = @pty_gen.pty_constants! {
+  TIOCGWINSZ_IOCTL | UInt64 | 0x5413UL | "Linux TIOCGWINSZ ioctl request code.";
+  TIOCSWINSZ_IOCTL | UInt64 | 0x5414UL | "Linux TIOCSWINSZ ioctl request code.";
+  TCGETS_IOCTL | UInt64 | 0x5401UL | "Linux TCGETS ioctl request code.";
+  TCSETS_IOCTL | UInt64 | 0x5402UL | "Linux TCSETS ioctl request code.";
+  TERMIOS_BUF_LEN | Int32 | 64 | "Byte buffer size for Linux struct termios ioctls.";
+  TERMIOS_IFLAG_ICRNL | UInt32 | 0x0100U | "termios c_iflag ICRNL bit.";
+  TERMIOS_IFLAG_IXON | UInt32 | 0x0400U | "termios c_iflag IXON bit.";
+  TERMIOS_OFLAG_OPOST | UInt32 | 0x0001U | "termios c_oflag OPOST bit.";
+  TERMIOS_LFLAG_ISIG | UInt32 | 0x0001U | "termios c_lflag ISIG bit.";
+  TERMIOS_LFLAG_ICANON | UInt32 | 0x0002U | "termios c_lflag ICANON bit.";
+  TERMIOS_LFLAG_ECHO | UInt32 | 0x0008U | "termios c_lflag ECHO bit.";
+  ERRNO_ESRCH | Int32 | 3 | "POSIX ESRCH errno.";
+  ERRNO_EIO | Int32 | 5 | "POSIX EIO errno.";
+  ERRNO_EBADF | Int32 | 9 | "POSIX EBADF errno.";
+  ERRNO_ECHILD | Int32 | 10 | "POSIX ECHILD errno.";
+  ERRNO_EINVAL | Int32 | 22 | "POSIX EINVAL errno.";
+  MAX_WINSIZE_DIM | Int32 | 65535 | "Maximum POSIX winsize row/column value.";
+}
+
+///|
+type SpawnResult = #(master_fd : Int32, pid : Int32)
+
+///|
+priv struct ReapBudget {
+  polls : Int32
+  step_ms : Int32
+}
+
+///|
+/// POSIX terminal window dimensions (`struct winsize`) in character cells and
+/// optional pixel dimensions.
+#derive(Eq, Debug)
+pub(all) struct WinSize {
+  cols : Int32
+  rows : Int32
+  xpixel : Int32
+  ypixel : Int32
+}
+
+///|
+pub extend WinSize with Eq::{equal}
+
+///|
+/// Constructs a `WinSize` with zero pixel dimensions.
+pub fn WinSize::new(
+  cols : Int32,
+  rows : Int32,
+  xpixel~ : Int32 = 0,
+  ypixel~ : Int32 = 0,
+) -> WinSize {
+  { cols, rows, xpixel, ypixel, }
+}
+
+///|
+/// Validates that `cols` and `rows` lie within `1..=65535` and pixel fields
+/// are non-negative and within `0..=65535`.
+pub fn WinSize::validate(self : WinSize) -> Unit raise @io.IoError {
+  if self.cols <= 0 ||
+    self.rows <= 0 ||
+    self.cols > MAX_WINSIZE_DIM ||
+    self.rows > MAX_WINSIZE_DIM {
+    raise @io.InvalidArgument(
+      reason=@fmt.format!(
+        "PTY cols/rows must be in 1..=65535, got {}x{}",
+        self.cols,
+        self.rows,
+      ),
+    )
+  }
+  if self.xpixel < 0 ||
+    self.ypixel < 0 ||
+    self.xpixel > MAX_WINSIZE_DIM ||
+    self.ypixel > MAX_WINSIZE_DIM {
+    raise @io.InvalidArgument(
+      reason=@fmt.format!(
+        "PTY xpixel/ypixel must be in 0..=65535, got {}x{}",
+        self.xpixel,
+        self.ypixel,
+      ),
+    )
+  }
+}
+
+///|
+fn WinSize::to_ioctl_bytes(self : WinSize) -> FixedArray[Byte] {
+  [
+    (self.rows & 0xFF).to_byte(),
+    ((self.rows >> 8) & 0xFF).to_byte(),
+    (self.cols & 0xFF).to_byte(),
+    ((self.cols >> 8) & 0xFF).to_byte(),
+    (self.xpixel & 0xFF).to_byte(),
+    ((self.xpixel >> 8) & 0xFF).to_byte(),
+    (self.ypixel & 0xFF).to_byte(),
+    ((self.ypixel >> 8) & 0xFF).to_byte(),
+  ]
+}
+
+///|
+fn winsize_from_ioctl_bytes(ws : FixedArray[Byte]) -> WinSize {
+  let rows = ws[0].to_int() | (ws[1].to_int() << 8)
+  let cols = ws[2].to_int() | (ws[3].to_int() << 8)
+  let xpixel = ws[4].to_int() | (ws[5].to_int() << 8)
+  let ypixel = ws[6].to_int() | (ws[7].to_int() << 8)
+  { cols, rows, xpixel, ypixel, }
+}
+
+///|
+/// Portable subset of POSIX `termios` line-discipline flags for a PTY.
+#derive(Eq, Debug)
+pub(all) struct TermiosConfig {
+  echo : Bool
+  canonical : Bool
+  isig : Bool
+  ixon : Bool
+  icrnl : Bool
+  opost : Bool
+}
+
+///|
+pub extend TermiosConfig with Eq::{equal}
+
+///|
+/// Returns a raw (non-canonical, no-echo, no-signal, no-postprocess) terminal mode.
+pub fn TermiosConfig::raw() -> TermiosConfig {
+  {
+    echo: false,
+    canonical: false,
+    isig: false,
+    ixon: false,
+    icrnl: false,
+    opost: false,
+  }
+}
+
+///|
+/// Returns a standard cooked (canonical, echo, signals, CR->NL, OPOST) terminal mode.
+pub fn TermiosConfig::cooked() -> TermiosConfig {
+  {
+    echo: true,
+    canonical: true,
+    isig: true,
+    ixon: true,
+    icrnl: true,
+    opost: true,
+  }
+}
+
+///|
+fn read_u32_le(buf : FixedArray[Byte], off : Int32) -> UInt32 {
+  buf[off].to_uint() | (buf[off + 1].to_uint() << 8) |
+    (buf[off + 2].to_uint() << 16) |
+    (buf[off + 3].to_uint() << 24)
+}
+
+///|
+fn write_u32_le(buf : FixedArray[Byte], off : Int32, val : UInt32) -> Unit {
+  buf[off] = (val & 0xFFU).to_byte()
+  buf[off + 1] = ((val >> 8) & 0xFFU).to_byte()
+  buf[off + 2] = ((val >> 16) & 0xFFU).to_byte()
+  buf[off + 3] = ((val >> 24) & 0xFFU).to_byte()
+}
+
+///|
+fn update_flag_bit(word : UInt32, mask : UInt32, enabled : Bool) -> UInt32 {
+  if enabled {
+    word | mask
+  } else {
+    word & mask.lnot()
+  }
+}
+
+///|
+fn encode_nul_sep_argv(argv : Array[String]) -> Bytes raise @io.IoError {
+  if argv.is_empty() {
+    raise @io.InvalidArgument(reason="argv must not be empty")
+  }
+  let buf = Buffer()
+  for arg in argv {
+    let bytes = @utf8.encode(arg)
+    for b in bytes {
+      if b == b'\x00' {
+        raise @io.InvalidArgument(reason="argv element contains NUL byte")
+      }
+      buf.write_byte(b)
+    }
+    buf.write_byte(b'\x00')
+  }
+  buf.to_bytes()
+}
+
+///|
+fn spawn_raw_pair(
+  packed : Bytes,
+  argc : Int32,
+  cwd_bytes : Bytes,
+  size : WinSize,
+) -> SpawnResult raise @io.IoError {
+  let out_master = Ref(-1)
+  let out_pid = Ref(-1)
+  let _ = @io.check_status(
+    mbt_pty_spawn_raw(
+      packed,
+      packed.length(),
+      argc,
+      cwd_bytes,
+      cwd_bytes.length(),
+      size.cols,
+      size.rows,
+      out_master,
+      out_pid,
+    ),
+    "pty_spawn",
+  )
+  #(master_fd = out_master.val, pid = out_pid.val)
+}
+
+///|
+fn wait_exit_with_budget(pid : Int32) using (budget : ReapBudget) -> Int32? {
+  for _ in 0..<budget.polls {
+    let status : Int32? = try {
+      @process.try_wait_pid(pid)
+    } catch {
+      _ => return Some(-1)
+    }
+    if status is Some(code) {
+      return Some(code)
+    }
+    let _ = @io.poll_fds([], budget.step_ms) catch {
+      _ => 0
+    }
+  }
+  None
+}
+
+///|
+/// POSIX.1-2008 pseudo-terminal (`posix_openpt`/`grantpt`/`unlockpt`/`ptsname_r`)
+/// owning a non-blocking, close-on-exec master fd and a child session/process group.
+///
+/// Zero external library dependency (no `-lutil`). All I/O, resize, wait, signal,
+/// and reap logic lives in pure MoonBit over `graft-contrib/unix/{io,process}`.
+struct Pty {
+  master : @io.OwnedFd
+  mut pid : Int32
+  mut exited : Bool
+  mut exit_code : Int32
+}
+
+///|
+/// Spawns `argv[0]` attached to a fresh pseudo-terminal with initial size
+/// `(cols, rows)` and optional working directory `cwd`.
+pub fn Pty::spawn(
+  argv : Array[String],
+  cols~ : Int32 = 80,
+  rows~ : Int32 = 24,
+  cwd? : String,
+) -> Pty raise @io.IoError {
+  let size = WinSize::new(cols, rows)
+  size.validate()
+  let packed = encode_nul_sep_argv(argv)
+  let cwd_bytes = match cwd {
+    None | Some("") => b""
+    Some(dir) => {
+      let encoded = @utf8.encode(dir)
+      for b in encoded {
+        if b == b'\x00' {
+          raise @io.InvalidArgument(reason="PTY cwd contains NUL byte")
+        }
+      }
+      encoded
+    }
+  }
+  let #(master_fd~, pid~) = spawn_raw_pair(
+    packed,
+    argv.length(),
+    cwd_bytes,
+    size,
+  )
+  {
+    master: @io.OwnedFd::from_raw(master_fd),
+    pid,
+    exited: false,
+    exit_code: 0,
+  }
+}
+
+///|
+/// Returns the borrowed non-blocking master fd for use with `poll_fds`
+/// (`RawFd(-1)` if closed).
+pub fn Pty::fd(self : Pty) -> @io.RawFd {
+  self.master.raw()
+}
+
+///|
+/// Returns the child session leader PID (`-1` if closed).
+pub fn Pty::pid(self : Pty) -> Int32 {
+  self.pid
+}
+
+///|
+/// Reads up to `max_bytes` from the PTY master without blocking.
+/// Raises `WouldBlock` on `EAGAIN`/`EWOULDBLOCK` and `Closed` on EOF/`EIO`.
+pub fn Pty::read_nonblocking(
+  self : Pty,
+  max_bytes~ : Int32 = 4096,
+) -> Bytes raise @io.IoError {
+  guard self.master.is_open() else { raise @io.Closed }
+  if max_bytes <= 0 {
+    return b""
+  }
+  let buf = FixedArray::make(max_bytes, b'\x00')
+  let raw_rc = @io.read_raw(self.master.raw().inner(), buf, len=max_bytes)
+  // Linux PTY masters return EIO when the slave side has closed.
+  if raw_rc == -ERRNO_EIO || raw_rc == 0 {
+    raise @io.Closed
+  }
+  let n = @io.check_status(raw_rc, "pty_read")
+  Bytes::from_array(buf[:n])
+}
+
+///|
+/// Writes up to `data.length()` bytes to the PTY master without blocking.
+/// Returns the number of bytes written, or raises `WouldBlock` on `EAGAIN`.
+pub fn Pty::write_some(
+  self : Pty,
+  data : BytesView,
+) -> Int32 raise @io.IoError {
+  guard self.master.is_open() else { raise @io.Closed }
+  if data.is_empty() {
+    return 0
+  }
+  @io.check_status(
+    @io.write_raw(
+      self.master.raw().inner(),
+      data.data(),
+      off=data.start_offset(),
+      len=data.length(),
+    ),
+    "pty_write",
+  )
+}
+
+///|
+/// Writes all bytes in `data` to the PTY master, polling for `POLL_OUT` on
+/// `WouldBlock` until complete.
+pub fn Pty::write_all(self : Pty, data : BytesView) -> Unit raise @io.IoError {
+  guard self.master.is_open() else { raise @io.Closed }
+  if data.is_empty() {
+    return
+  }
+  let backing = data.data()
+  let base = data.start_offset()
+  let total = data.length()
+  let mut off = 0
+  for;; {
+    if off >= total {
+      break
+    }
+    let res = Ok(
+      @io.check_status(
+        @io.write_raw(
+          self.master.raw().inner(),
+          backing,
+          off=base + off,
+          len=total - off,
+        ),
+        "pty_write",
+      ),
+    ) catch {
+      @io.WouldBlock => Err(@io.WouldBlock)
+      err => raise err
+    }
+    match res {
+      Ok(n) => {
+        if n <= 0 {
+          raise @io.Closed
+        }
+        off += n
+      }
+      Err(_) => {
+        let entry = @io.PollEntry::new(self.fd(), @io.POLL_OUT)
+        let _ = @io.poll_fds([entry], 1000)
+      }
+    }
+  }
+}
+
+///|
+/// Updates the PTY window dimensions via `TIOCSWINSZ`.
+pub fn Pty::resize(
+  self : Pty,
+  cols : Int32,
+  rows : Int32,
+) -> Unit raise @io.IoError {
+  self.resize_winsize(WinSize::new(cols, rows))
+}
+
+///|
+/// Updates the PTY window dimensions from a structured `WinSize` via `TIOCSWINSZ`.
+pub fn Pty::resize_winsize(
+  self : Pty,
+  size : WinSize,
+) -> Unit raise @io.IoError {
+  if !self.master.is_open() {
+    raise @io.SysError(errno=ERRNO_EBADF, op="pty_resize")
+  }
+  size.validate()
+  let ws = size.to_ioctl_bytes()
+  let _ = @io.check_status(
+    @io.ioctl_bytes(self.master.raw().inner(), TIOCSWINSZ_IOCTL, ws),
+    "pty_resize",
+  )
+}
+
+///|
+/// Queries the current PTY window dimensions via `TIOCGWINSZ`.
+pub fn Pty::winsize(self : Pty) -> WinSize raise @io.IoError {
+  if !self.master.is_open() {
+    raise @io.SysError(errno=ERRNO_EBADF, op="pty_winsize")
+  }
+  let ws = FixedArray::make(8, b'\x00')
+  let _ = @io.check_status(
+    @io.ioctl_bytes(self.master.raw().inner(), TIOCGWINSZ_IOCTL, ws),
+    "pty_winsize",
+  )
+  winsize_from_ioctl_bytes(ws)
+}
+
+///|
+/// Reads the active `TermiosConfig` flags from the PTY via `TCGETS`.
+pub fn Pty::termios(self : Pty) -> TermiosConfig raise @io.IoError {
+  if !self.master.is_open() {
+    raise @io.SysError(errno=ERRNO_EBADF, op="pty_termios")
+  }
+  let buf = FixedArray::make(TERMIOS_BUF_LEN, b'\x00')
+  let _ = @io.check_status(
+    @io.ioctl_bytes(self.master.raw().inner(), TCGETS_IOCTL, buf),
+    "pty_termios",
+  )
+  let iflag = read_u32_le(buf, 0)
+  let oflag = read_u32_le(buf, 4)
+  let lflag = read_u32_le(buf, 12)
+  {
+    echo: (lflag & TERMIOS_LFLAG_ECHO) != 0U,
+    canonical: (lflag & TERMIOS_LFLAG_ICANON) != 0U,
+    isig: (lflag & TERMIOS_LFLAG_ISIG) != 0U,
+    ixon: (iflag & TERMIOS_IFLAG_IXON) != 0U,
+    icrnl: (iflag & TERMIOS_IFLAG_ICRNL) != 0U,
+    opost: (oflag & TERMIOS_OFLAG_OPOST) != 0U,
+  }
+}
+
+///|
+/// Applies `cfg` onto the PTY's termios structure via read-modify-write
+/// (`TCGETS` + `TCSETS`), preserving unrelated control characters and baud rates.
+pub fn Pty::set_termios(
+  self : Pty,
+  cfg : TermiosConfig,
+) -> Unit raise @io.IoError {
+  if !self.master.is_open() {
+    raise @io.SysError(errno=ERRNO_EBADF, op="pty_set_termios")
+  }
+  let buf = FixedArray::make(TERMIOS_BUF_LEN, b'\x00')
+  let _ = @io.check_status(
+    @io.ioctl_bytes(self.master.raw().inner(), TCGETS_IOCTL, buf),
+    "pty_set_termios",
+  )
+  let iflag = update_flag_bit(
+    update_flag_bit(read_u32_le(buf, 0), TERMIOS_IFLAG_IXON, cfg.ixon),
+    TERMIOS_IFLAG_ICRNL,
+    cfg.icrnl,
+  )
+  let oflag = update_flag_bit(
+    read_u32_le(buf, 4),
+    TERMIOS_OFLAG_OPOST,
+    cfg.opost,
+  )
+  let lflag = update_flag_bit(
+    update_flag_bit(
+      update_flag_bit(read_u32_le(buf, 12), TERMIOS_LFLAG_ECHO, cfg.echo),
+      TERMIOS_LFLAG_ICANON,
+      cfg.canonical,
+    ),
+    TERMIOS_LFLAG_ISIG,
+    cfg.isig,
+  )
+  write_u32_le(buf, 0, iflag)
+  write_u32_le(buf, 4, oflag)
+  write_u32_le(buf, 12, lflag)
+  let _ = @io.check_status(
+    @io.ioctl_bytes(self.master.raw().inner(), TCSETS_IOCTL, buf),
+    "pty_set_termios",
+  )
+}
+
+///|
+/// Non-blocking check for child exit. Returns `Some(exit_code)` once the child
+/// has exited, or `None` while still running.
+pub fn Pty::try_wait(self : Pty) -> Int32? raise @io.IoError {
+  if self.exited {
+    return Some(self.exit_code)
+  }
+  if self.pid <= 0 {
+    raise @io.SysError(errno=ERRNO_ECHILD, op="pty_wait")
+  }
+  match @process.try_wait_pid(self.pid) {
+    None => None
+    Some(code) => {
+      self.exited = true
+      self.exit_code = code
+      Some(code)
+    }
+  }
+}
+
+///|
+/// Sends `sig` to the PTY child's process group (`kill(-pid, sig)`).
+pub fn Pty::signal(self : Pty, sig : Int32) -> Unit raise @io.IoError {
+  if self.pid <= 0 || self.exited {
+    raise @io.SysError(errno=ERRNO_ESRCH, op="pty_signal")
+  }
+  if sig <= 0 {
+    raise @io.SysError(errno=ERRNO_EINVAL, op="pty_signal")
+  }
+  @process.kill_pgroup(self.pid, sig)
+}
+
+///|
+/// Closes the master fd, sends `SIGHUP`/`SIGTERM` to the child process group
+/// (escalating to `SIGKILL` after 100ms), and reaps the child. Idempotent.
+pub fn Pty::close(self : Pty) -> Unit {
+  self.master.close()
+  if self.pid > 0 && !self.exited {
+    let pid = self.pid
+    self.pid = -1
+    let mut done = false
+    try {
+      match @process.try_wait_pid(pid) {
+        Some(code) => {
+          self.exited = true
+          self.exit_code = code
+          done = true
+        }
+        None => ()
+      }
+    } catch {
+      _ => done = true
+    }
+    if !done {
+      let _ = @process.kill_pgroup(pid, @process.SIG_HUP) catch {
+        _ => ()
+      }
+      let _ = @process.kill_pgroup(pid, @process.SIG_TERM) catch {
+        _ => ()
+      }
+      given budget : ReapBudget = { polls: 20, step_ms: 5, }
+      match wait_exit_with_budget(pid) {
+        Some(code) => {
+          if code >= 0 {
+            self.exited = true
+            self.exit_code = code
+          }
+          done = true
+        }
+        None => ()
+      }
+      if !done {
+        let _ = @process.kill_pgroup(pid, @process.SIG_KILL) catch {
+          _ => ()
+        }
+        try {
+          let code = @process.wait_pid_blocking(pid)
+          self.exited = true
+          self.exit_code = code
+        } catch {
+          _ => ()
+        }
+      }
+    }
+  } else {
+    self.pid = -1
+  }
+}
